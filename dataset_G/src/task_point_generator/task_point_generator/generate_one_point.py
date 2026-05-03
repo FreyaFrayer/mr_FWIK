@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -21,6 +22,10 @@ import numpy as np
 
 from moveit.core.robot_state import RobotState
 from moveit.planning import MoveItPy
+
+
+_PANDA_DESCRIPTION_PACKAGE = "moveit_resources_panda_description"
+_PANDA_URDF_RELATIVE_PATH = Path("urdf") / "panda.urdf"
 
 
 @dataclass(frozen=True)
@@ -124,6 +129,63 @@ def _fallback_bounds_by_name(
     }
 
 
+def _resolve_panda_urdf_path() -> Path:
+    candidates: List[Path] = []
+    try:
+        from ament_index_python.packages import get_package_share_directory
+
+        candidates.append(
+            Path(get_package_share_directory(_PANDA_DESCRIPTION_PACKAGE))
+            / _PANDA_URDF_RELATIVE_PATH
+        )
+    except Exception:
+        pass
+
+    candidates.append(
+        Path(__file__).resolve().parents[2]
+        / "moveit_resources"
+        / "panda_description"
+        / _PANDA_URDF_RELATIVE_PATH
+    )
+
+    for path in candidates:
+        if path.exists():
+            return path
+    searched = ", ".join(str(path) for path in candidates)
+    raise FileNotFoundError(f"Could not find Panda URDF. Searched: {searched}")
+
+
+def _load_panda_soft_position_bounds() -> Dict[str, Tuple[float, float]]:
+    urdf_path = _resolve_panda_urdf_path()
+    try:
+        root = ET.parse(str(urdf_path)).getroot()
+    except ET.ParseError as exc:
+        raise RuntimeError(f"Failed to parse Panda URDF: {urdf_path}") from exc
+
+    bounds: Dict[str, Tuple[float, float]] = {}
+    for joint in root.findall("joint"):
+        name = str(joint.attrib.get("name", "")).strip()
+        if not name:
+            continue
+        safety = joint.find("safety_controller")
+        if safety is None:
+            continue
+        try:
+            lower = float(safety.attrib["soft_lower_limit"])
+            upper = float(safety.attrib["soft_upper_limit"])
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError(
+                f"Invalid soft limits for joint {name!r} in {urdf_path}"
+            ) from exc
+        if not (math.isfinite(lower) and math.isfinite(upper) and lower < upper):
+            raise RuntimeError(
+                f"Invalid soft limits for joint {name!r} in {urdf_path}: "
+                f"[{lower}, {upper}]"
+            )
+        bounds[name] = (lower, upper)
+    return bounds
+
+
 def _extract_joint_limits(
     jmg: Any,
     joint_names: Sequence[str],
@@ -133,26 +195,15 @@ def _extract_joint_limits(
 ) -> List[JointLimit]:
     limits: List[JointLimit] = []
     fallback_by_name = _fallback_bounds_by_name(joint_names, fallback_lower, fallback_upper)
-    bounds = []
-    try:
-        bounds = list(jmg.active_joint_model_bounds)
-    except Exception:
-        bounds = []
+    urdf_bounds = _load_panda_soft_position_bounds()
+    missing = [str(name) for name in joint_names if str(name) not in urdf_bounds]
+    if missing:
+        raise RuntimeError(
+            "Missing Panda URDF soft limits for active joint(s): " + ", ".join(missing)
+        )
 
     for i, name in enumerate(joint_names):
-        fallback = fallback_by_name.get(str(name), (-math.pi, math.pi))
-        lo, hi = float(fallback[0]), float(fallback[1])
-
-        if i < len(bounds):
-            bound = bounds[i]
-            try:
-                if bool(getattr(bound, "position_bounded")):
-                    b_lo = float(getattr(bound, "min_position"))
-                    b_hi = float(getattr(bound, "max_position"))
-                    if math.isfinite(b_lo) and math.isfinite(b_hi) and b_lo < b_hi:
-                        lo, hi = b_lo, b_hi
-            except Exception:
-                pass
+        lo, hi = urdf_bounds[str(name)]
 
         if str(name) in fallback_by_name:
             fb_lo, fb_hi = fallback_by_name[str(name)]

@@ -2,21 +2,16 @@ from __future__ import annotations
 
 import math
 import importlib
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, Tuple
 
 import numpy as np
 
 
-_PANDA_POSITION_BOUNDS = {
-    "panda_joint1": (-2.8973, 2.8973),
-    "panda_joint2": (-1.7628, 1.7628),
-    "panda_joint3": (-2.8973, 2.8973),
-    "panda_joint4": (-3.0718, -0.0698),
-    "panda_joint5": (-2.8973, 2.8973),
-    "panda_joint6": (-0.0175, 3.7525),
-    "panda_joint7": (-2.8973, 2.8973),
-}
+_PANDA_DESCRIPTION_PACKAGE = "moveit_resources_panda_description"
+_PANDA_URDF_RELATIVE_PATH = Path("urdf") / "panda.urdf"
 
 _PANDA_DYNAMICS = {
     "panda_joint1": (2.1750, 3.75),
@@ -240,7 +235,71 @@ def build_state_collision_checker(ctx: RobotContext) -> Tuple[Optional[Callable[
     return _check, ""
 
 
+def _resolve_panda_urdf_path() -> Path:
+    candidates: list[Path] = []
+    try:
+        from ament_index_python.packages import get_package_share_directory
+
+        candidates.append(
+            Path(get_package_share_directory(_PANDA_DESCRIPTION_PACKAGE))
+            / _PANDA_URDF_RELATIVE_PATH
+        )
+    except Exception:
+        pass
+
+    candidates.append(
+        Path(__file__).resolve().parents[2]
+        / "moveit_resources"
+        / "panda_description"
+        / _PANDA_URDF_RELATIVE_PATH
+    )
+
+    for path in candidates:
+        if path.exists():
+            return path
+    searched = ", ".join(str(path) for path in candidates)
+    raise FileNotFoundError(f"Could not find Panda URDF. Searched: {searched}")
+
+
+def _load_panda_hard_position_bounds() -> dict[str, tuple[float, float]]:
+    urdf_path = _resolve_panda_urdf_path()
+    try:
+        root = ET.parse(str(urdf_path)).getroot()
+    except ET.ParseError as exc:
+        raise RuntimeError(f"Failed to parse Panda URDF: {urdf_path}") from exc
+
+    bounds: dict[str, tuple[float, float]] = {}
+    for joint in root.findall("joint"):
+        name = str(joint.attrib.get("name", "")).strip()
+        if not name:
+            continue
+        limit = joint.find("limit")
+        if limit is None:
+            continue
+        try:
+            lower = float(limit.attrib["lower"])
+            upper = float(limit.attrib["upper"])
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError(
+                f"Invalid hard limits for joint {name!r} in {urdf_path}"
+            ) from exc
+        if not (math.isfinite(lower) and math.isfinite(upper) and lower < upper):
+            raise RuntimeError(
+                f"Invalid hard limits for joint {name!r} in {urdf_path}: "
+                f"[{lower}, {upper}]"
+            )
+        bounds[name] = (lower, upper)
+    return bounds
+
+
 def _extract_joint_limits(jmg: Any, joint_names: Sequence[str]) -> list[JointLimit]:
+    urdf_bounds = _load_panda_hard_position_bounds()
+    missing = [str(name) for name in joint_names if str(name) not in urdf_bounds]
+    if missing:
+        raise RuntimeError(
+            "Missing Panda URDF hard limits for active joint(s): " + ", ".join(missing)
+        )
+
     try:
         bounds = list(jmg.active_joint_model_bounds)
     except Exception:
@@ -249,19 +308,12 @@ def _extract_joint_limits(jmg: Any, joint_names: Sequence[str]) -> list[JointLim
     limits: list[JointLimit] = []
     for index, joint_name_raw in enumerate(joint_names):
         joint_name = str(joint_name_raw)
-        fallback_pos = _PANDA_POSITION_BOUNDS.get(joint_name, (-math.pi, math.pi))
         fallback_dyn = _PANDA_DYNAMICS.get(joint_name, (2.0, 3.0))
-        lo, hi = fallback_pos
+        lo, hi = urdf_bounds[joint_name]
         vmax, amax = fallback_dyn
 
         if index < len(bounds):
             bound = bounds[index]
-            try:
-                if bool(getattr(bound, "position_bounded")):
-                    lo = float(getattr(bound, "min_position"))
-                    hi = float(getattr(bound, "max_position"))
-            except Exception:
-                pass
             vmax = _read_positive_attr(
                 bound,
                 ("max_velocity", "max_velocity_", "velocity", "max_velocity_limit"),

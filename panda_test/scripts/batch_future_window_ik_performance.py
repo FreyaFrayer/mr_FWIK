@@ -179,15 +179,6 @@ def _run_one_launch(
     return int(proc.returncode)
 
 
-def _tail_text(path: Path, *, max_lines: int = 80) -> str:
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            lines = handle.readlines()
-    except Exception as exc:
-        return f"<failed to read log {path}: {exc}>"
-    return "".join(lines[-max(1, int(max_lines)) :]).rstrip()
-
-
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -351,8 +342,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         totals_by_ws=totals_by_ws,
     )
 
-    for ws in window_sizes:
-        for sample_index in sample_indices:
+    for sample_index in sample_indices:
+        for ws in window_sizes:
             completed += 1
             data_id = int(sample_index) + 1
             output_csv = run_csv_root / f"ws_{int(ws):02d}" / f"task_{data_id:03d}.csv"
@@ -409,31 +400,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 continue
 
             if args.dry_run:
-                continue
-
-            if not output_csv.exists():
-                print(
-                    f"[batch][ERROR] ros2 launch finished but CSV was not created: {output_csv}",
-                    file=sys.stderr,
-                )
-                if log_file is not None:
-                    print(f"[batch][ERROR] log: {log_file}", file=sys.stderr)
-                    print("[batch][ERROR] log tail:", file=sys.stderr)
-                    print(_tail_text(log_file), file=sys.stderr)
-                if not args.keep_going:
-                    _write_summary_csv(
-                        summary_csv=summary_csv,
-                        sample_indices=sample_indices,
-                        window_sizes=window_sizes,
-                        totals_by_ws=totals_by_ws,
-                    )
-                    return 1
-                _write_summary_csv(
-                    summary_csv=summary_csv,
-                    sample_indices=sample_indices,
-                    window_sizes=window_sizes,
-                    totals_by_ws=totals_by_ws,
-                )
                 continue
 
             try:
