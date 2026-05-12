@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+import importlib
+import math
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence, Tuple
+
+import numpy as np
+
+
+_PANDA_DESCRIPTION_PACKAGE = "moveit_resources_panda_description"
+_PANDA_URDF_RELATIVE_PATH = Path("urdf") / "panda.urdf"
+
+_PANDA_DYNAMICS = {
+    "panda_joint1": (2.1750, 3.75),
+    "panda_joint2": (2.1750, 1.875),
+    "panda_joint3": (2.1750, 2.5),
+    "panda_joint4": (2.1750, 3.125),
+    "panda_joint5": (2.6100, 3.75),
+    "panda_joint6": (2.6100, 5.0),
+    "panda_joint7": (2.6100, 5.0),
+}
+
+
+@dataclass(frozen=True)
+class JointLimit:
+    min_position: float
+    max_position: float
+    max_velocity: float
+    max_acceleration: float
+
+    def clamp(self, value: float) -> float:
+        return float(min(max(float(value), self.min_position), self.max_position))
+
+
+@dataclass(frozen=True)
+class RobotContext:
+    moveit_py: Any
+    robot_model: Any
+    group: str
+    tip_link: str
+    joint_names: Sequence[str]
+    joint_limits: Sequence[JointLimit]
+    collision_checker: Optional[Callable[[Any], Optional[bool]]] = None
+    collision_checker_reason: str = ""
+
+    @property
+    def dof(self) -> int:
+        return int(len(self.joint_names))
+
+    @property
+    def lower_bounds(self) -> np.ndarray:
+        return np.asarray([limit.min_position for limit in self.joint_limits], dtype=float)
+
+    @property
+    def upper_bounds(self) -> np.ndarray:
+        return np.asarray([limit.max_position for limit in self.joint_limits], dtype=float)
+
+    @property
+    def velocity_limits(self) -> np.ndarray:
+        return np.asarray([limit.max_velocity for limit in self.joint_limits], dtype=float)
+
+    @property
+    def acceleration_limits(self) -> np.ndarray:
+        return np.asarray([limit.max_acceleration for limit in self.joint_limits], dtype=float)
+
+
+def load_robot_context(
+    *,
+    node_name: str = "mcc_performance",
+    group: str = "panda_arm",
+    tip_link: str = "",
+    require_collision_checker: bool = False,
+) -> RobotContext:
+    """Load MoveItPy robot context from injected robot_description parameters."""
+
+    _ensure_moveit_core_bindings_loaded()
+
+    from moveit.planning import MoveItPy
+
+    moveit_py = MoveItPy(node_name=node_name)
+    robot_model = moveit_py.get_robot_model()
+    if not robot_model.has_joint_model_group(group):
+        raise RuntimeError(
+            f"MoveIt group '{group}' not found. Available groups: {robot_model.joint_model_group_names}"
+        )
+
+    jmg = robot_model.get_joint_model_group(group)
+    joint_names = list(getattr(jmg, "active_joint_model_names", getattr(jmg, "joint_model_names", [])))
+    if not tip_link:
+        link_names = list(getattr(jmg, "link_model_names", []))
+        if not link_names:
+            raise RuntimeError("Cannot infer tip_link because JointModelGroup has no link_model_names.")
+        tip_link = str(link_names[-1])
+
+    joint_limits = _extract_joint_limits(jmg, joint_names)
+    ctx_without_collision = RobotContext(
+        moveit_py=moveit_py,
+        robot_model=robot_model,
+        group=str(group),
+        tip_link=str(tip_link),
+        joint_names=joint_names,
+        joint_limits=joint_limits,
+    )
+    collision_checker, reason = build_state_collision_checker(ctx_without_collision)
+    if collision_checker is None and require_collision_checker:
+        raise RuntimeError("Self-collision checker is required but unavailable: " + str(reason))
+
+    return RobotContext(
+        moveit_py=moveit_py,
+        robot_model=robot_model,
+        group=str(group),
+        tip_link=str(tip_link),
+        joint_names=joint_names,
+        joint_limits=joint_limits,
+        collision_checker=collision_checker,
+        collision_checker_reason=str(reason),
+    )
+
+
+def _ensure_moveit_core_bindings_loaded() -> None:
+    for module_name in (
+        "moveit.core.robot_model",
+        "moveit.core.robot_state",
+    ):
+        try:
+            importlib.import_module(module_name)
+        except Exception:
+            continue
+
+
+def make_robot_state(ctx: RobotContext, q: Sequence[float]):
+    from moveit.core.robot_state import RobotState
+
+    q_arr = np.asarray(q, dtype=float)
+    if q_arr.shape[0] != ctx.dof:
+        raise ValueError(f"joint vector length {q_arr.shape[0]} != dof {ctx.dof}")
+    q_arr = np.minimum(np.maximum(q_arr, ctx.lower_bounds), ctx.upper_bounds)
+
+    state = RobotState(ctx.robot_model)
+    state.set_to_default_values()
+    state.set_joint_group_positions(ctx.group, q_arr.tolist())
+    state.update()
+    return state
+
+
+def compute_condition_ratio(state: Any, ctx: RobotContext) -> float:
+    jacobian = compute_jacobian(state, ctx)
+    singular_values = np.linalg.svd(jacobian, compute_uv=False)
+    if singular_values.size == 0:
+        return 0.0
+    sigma_max = float(np.max(singular_values))
+    sigma_min = float(np.min(singular_values))
+    if sigma_max <= 1e-12:
+        return 0.0
+    return float(sigma_min / sigma_max)
+
+
+def compute_jacobian(state: Any, ctx: RobotContext) -> np.ndarray:
+    reference = np.zeros(3, dtype=float)
+    attempts = [
+        ((ctx.group, ctx.tip_link, reference, False), {}),
+        ((ctx.group, reference), {}),
+    ]
+    last_error: Optional[BaseException] = None
+    for args, kwargs in attempts:
+        try:
+            jacobian = state.get_jacobian(*args, **kwargs)
+            arr = np.asarray(jacobian, dtype=float)
+            if arr.ndim != 2 or arr.shape[1] != ctx.dof or arr.shape[0] < 6:
+                raise RuntimeError(f"unexpected Jacobian shape {arr.shape}")
+            return arr[:6, :]
+        except TypeError as exc:
+            last_error = exc
+        except Exception as exc:
+            last_error = exc
+    raise RuntimeError(f"Could not compute Jacobian: {last_error}")
+
+
+def build_state_collision_checker(ctx: RobotContext) -> Tuple[Optional[Callable[[Any], Optional[bool]]], str]:
+    psm = None
+    for attr_name in ("get_planning_scene_monitor", "getPlanningSceneMonitor", "planning_scene_monitor"):
+        try:
+            attr = getattr(ctx.moveit_py, attr_name)
+            psm = attr() if callable(attr) else attr
+            if psm is not None:
+                break
+        except Exception:
+            continue
+
+    if psm is None:
+        return None, "planning_scene_monitor is not available from MoveItPy"
+
+    def _check(state: Any) -> Optional[bool]:
+        state.update()
+
+        flag = _query_state_collision_on_target(psm, state=state, group=ctx.group)
+        if flag is not None:
+            return bool(flag)
+
+        for lock_name in ("read_only", "readOnly", "locked_planning_scene_ro", "lockedPlanningSceneRO"):
+            lock_fn = getattr(psm, lock_name, None)
+            if lock_fn is None:
+                continue
+            try:
+                lock = lock_fn()
+            except Exception:
+                continue
+            try:
+                with lock as scene:
+                    flag = _query_state_collision_on_target(scene, state=state, group=ctx.group)
+                    if flag is not None:
+                        return bool(flag)
+            except Exception:
+                continue
+
+        for getter_name in ("get_planning_scene", "getPlanningScene", "planning_scene"):
+            try:
+                getter = getattr(psm, getter_name)
+                scene = getter() if callable(getter) else getter
+            except Exception:
+                continue
+            if scene is None:
+                continue
+            flag = _query_state_collision_on_target(scene, state=state, group=ctx.group)
+            if flag is not None:
+                return bool(flag)
+
+        return None
+
+    return _check, ""
+
+
+def _resolve_panda_urdf_path() -> Path:
+    candidates: list[Path] = []
+    try:
+        from ament_index_python.packages import get_package_share_directory
+
+        candidates.append(
+            Path(get_package_share_directory(_PANDA_DESCRIPTION_PACKAGE))
+            / _PANDA_URDF_RELATIVE_PATH
+        )
+    except Exception:
+        pass
+
+    candidates.append(
+        Path(__file__).resolve().parents[2]
+        / "moveit_resources"
+        / "panda_description"
+        / _PANDA_URDF_RELATIVE_PATH
+    )
+
+    for path in candidates:
+        if path.exists():
+            return path
+    searched = ", ".join(str(path) for path in candidates)
+    raise FileNotFoundError(f"Could not find Panda URDF. Searched: {searched}")
+
+
+def _load_panda_hard_position_bounds() -> dict[str, tuple[float, float]]:
+    urdf_path = _resolve_panda_urdf_path()
+    try:
+        root = ET.parse(str(urdf_path)).getroot()
+    except ET.ParseError as exc:
+        raise RuntimeError(f"Failed to parse Panda URDF: {urdf_path}") from exc
+
+    bounds: dict[str, tuple[float, float]] = {}
+    for joint in root.findall("joint"):
+        name = str(joint.attrib.get("name", "")).strip()
+        if not name:
+            continue
+        limit = joint.find("limit")
+        if limit is None:
+            continue
+        try:
+            lower = float(limit.attrib["lower"])
+            upper = float(limit.attrib["upper"])
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError(f"Invalid hard limits for joint {name!r} in {urdf_path}") from exc
+        if not (math.isfinite(lower) and math.isfinite(upper) and lower < upper):
+            raise RuntimeError(
+                f"Invalid hard limits for joint {name!r} in {urdf_path}: [{lower}, {upper}]"
+            )
+        bounds[name] = (lower, upper)
+    return bounds
+
+
+def _extract_joint_limits(jmg: Any, joint_names: Sequence[str]) -> list[JointLimit]:
+    urdf_bounds = _load_panda_hard_position_bounds()
+    missing = [str(name) for name in joint_names if str(name) not in urdf_bounds]
+    if missing:
+        raise RuntimeError(
+            "Missing Panda URDF hard limits for active joint(s): " + ", ".join(missing)
+        )
+
+    try:
+        bounds = list(jmg.active_joint_model_bounds)
+    except Exception:
+        bounds = []
+
+    limits: list[JointLimit] = []
+    for index, joint_name_raw in enumerate(joint_names):
+        joint_name = str(joint_name_raw)
+        fallback_dyn = _PANDA_DYNAMICS.get(joint_name, (2.0, 3.0))
+        lo, hi = urdf_bounds[joint_name]
+        vmax, amax = fallback_dyn
+
+        if index < len(bounds):
+            bound = bounds[index]
+            vmax = _read_positive_attr(
+                bound,
+                ("max_velocity", "max_velocity_", "velocity", "max_velocity_limit"),
+                fallback=float(vmax),
+            )
+            amax = _read_positive_attr(
+                bound,
+                ("max_acceleration", "max_acceleration_", "acceleration", "max_acceleration_limit"),
+                fallback=float(amax),
+            )
+
+        limits.append(
+            JointLimit(
+                min_position=float(lo),
+                max_position=float(hi),
+                max_velocity=float(vmax),
+                max_acceleration=float(amax),
+            )
+        )
+    return limits
+
+
+def _read_positive_attr(obj: Any, names: Sequence[str], *, fallback: float) -> float:
+    for name in names:
+        if not hasattr(obj, name):
+            continue
+        try:
+            value = float(getattr(obj, name))
+            if value > 1e-9 and math.isfinite(value):
+                return value
+        except Exception:
+            continue
+    return float(fallback)
+
+
+def _query_state_collision_on_target(target: Any, *, state: Any, group: str) -> Optional[bool]:
+    for method_name in ("is_state_colliding", "isStateColliding"):
+        fn = getattr(target, method_name, None)
+        if fn is None:
+            continue
+        candidates = [
+            ((), {"robot_state": state}),
+            ((state,), {}),
+            ((), {"robot_state": state, "joint_model_group_name": str(group)}),
+            ((), {"robot_state": state, "group_name": str(group)}),
+            ((), {"robot_state": state, "group": str(group)}),
+            ((state, str(group)), {}),
+        ]
+        for args, kwargs in candidates:
+            try:
+                flag = _normalize_collision_result(fn(*args, **kwargs))
+            except TypeError:
+                continue
+            except Exception:
+                continue
+            if flag is not None:
+                return bool(flag)
+    return None
+
+
+def _normalize_collision_result(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return bool(int(value))
+    if isinstance(value, tuple) and value:
+        return _normalize_collision_result(value[0])
+    for attr_name in ("collision", "is_collision", "colliding", "is_colliding"):
+        try:
+            if hasattr(value, attr_name):
+                return _normalize_collision_result(getattr(value, attr_name))
+        except Exception:
+            continue
+    return None

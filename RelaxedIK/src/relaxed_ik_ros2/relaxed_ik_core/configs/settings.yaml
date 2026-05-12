@@ -1,0 +1,8 @@
+urdf: panda_jazzy.urdf
+link_radius: 0.05
+base_links:
+  - panda_link0
+ee_links:
+  - panda_link8
+starting_config: [0.0, -0.785398163397, 0.0, -2.35619449019, 0.0, 1.57079632679, 0.785398163397]
+obstacles:

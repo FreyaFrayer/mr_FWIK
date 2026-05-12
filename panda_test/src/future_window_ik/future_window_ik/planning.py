@@ -17,6 +17,7 @@ class JointPlanResult:
     planning_elapsed_s: float
     final_joint_positions: Sequence[float]
     note: str = ""
+    trajectory_msg: Any | None = None
 
 
 class JointTargetPlanner:
@@ -93,6 +94,7 @@ class JointTargetPlanner:
                 note=f"cannot read trajectory duration: {exc}",
             )
 
+        trajectory_msg = _extract_trajectory_msg(trajectory)
         q_next = _extract_last_joint_positions(trajectory, self.ctx.joint_names)
         if q_next is None:
             q_next = goal_arr.tolist()
@@ -102,6 +104,7 @@ class JointTargetPlanner:
             trajectory_time_s=float(trajectory_time_s),
             planning_elapsed_s=planning_elapsed_s,
             final_joint_positions=[float(v) for v in q_next],
+            trajectory_msg=trajectory_msg,
         )
 
 

@@ -26,6 +26,7 @@ setup(
         "console_scripts": [
             "future_window_ik_dataset_demo = future_window_ik.dataset_demo_node:main",
             "future_window_ik_performance = future_window_ik.performance_node:main",
+            "future_window_ik_visualization = future_window_ik.visualization_node:main",
         ],
     },
 )
