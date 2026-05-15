@@ -1,2 +1,6 @@
 mr_WLA-0301/
 panda_test/scripts/__pycache__/
+.DS_Store
+__pycache__/
+*.pyc
+ik_solutions_*.h5

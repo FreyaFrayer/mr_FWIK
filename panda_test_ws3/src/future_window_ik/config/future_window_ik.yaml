@@ -1,0 +1,29 @@
+future_window_ik_dataset_demo:
+  ros__parameters:
+    dataset_path: "task_point_dataset.h5"
+    ik_solutions_h5_path: "data/ik_solutions.h5"
+    sample_index: 0
+    start_point_index: 0
+    max_steps: 0
+    group: "panda_arm"
+    tip_link: "panda_link8"
+    current_joint_positions: ""
+    window_size: 5
+    candidate_count: 16
+    max_attempts_per_point: 800
+    ik_timeout_s: 0.001
+    enable_uniqueness_filter: false
+    uniqueness_resolution_rad: 0.01
+    random_seed: 7
+    interpolation_steps: 6
+    condition_ratio_min: 0.0001
+    near_joint_limit_margin: 0.05
+    w_col: 0.2
+    w_sin: 0.05
+    w_lim: 0.05
+    enable_self_collision_filter: false
+    enable_self_collision_penalty: false
+    enable_singularity_penalty: false
+    enable_near_joint_limit_penalty: false
+    require_collision_checker: false
+    require_singularity_check: true
