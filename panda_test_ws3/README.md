@@ -206,6 +206,54 @@ The next sliding window advances with the rank-1 path's `future1_id`, matching
 the selected-id CSV chain. `--sample-num N` limits processing to the first `N`
 samples in the dataset.
 
+## Self-Collision Risk Dataset
+
+Generate the edge-level Pilz PTP self-collision table and the ws3 candidate
+risk labels from `task_point_dataset_200.h5` and `ik_solutions_200.h5`:
+
+```bash
+ros2 launch future_window_ik future_window_ik_generate_self_collision_dataset.launch.py \
+  dataset_path:=../task_point_dataset_200.h5 \
+  ik_solutions_h5_path:=../ik_solutions_200.h5 \
+  output_h5:=../self_collision_ws3_200.h5 \
+  window_size:=3 \
+  num_solutions:=200 \
+  overwrite:=true
+```
+
+The output contains `/edge_collision_dataset` with fields
+`sample_id,from_task_point_id,to_task_point_id,from_ik_id,to_ik_id,edge_collision_status`
+and `/candidate_collision_probability` with fields
+`sample_id,task_point_id,current_ik_id,num_total_paths,num_collision_paths,collision_probability`.
+For `window_size:=3` and 200 IK candidates, `num_total_paths` is `200^3 =
+8000000`.
+
+Edge generation is expensive because each adjacent IK pair invokes Pilz PTP.
+Use a small subset first:
+
+```bash
+ros2 launch future_window_ik future_window_ik_generate_self_collision_dataset.launch.py \
+  sample_num:=1 \
+  num_solutions:=20 \
+  output_h5:=../self_collision_ws3_20_smoke.h5 \
+  overwrite:=true
+```
+
+`sample_num:=N` reads the first `N` samples from `../task_point_dataset_200.h5`.
+The generator prints text progress bars to stderr for overall edge generation,
+the active edge pair, and probability aggregation. The launch file defaults
+`ros_log_level:=error` so MoveIt INFO/WARN logs do not hide the progress
+messages; set `ros_log_level:=warn` or `ros_log_level:=info` only when
+debugging MoveIt internals.
+Interrupted runs can continue with `resume:=true`. After all edge rows are
+complete, probabilities can be recomputed without planning:
+
+```bash
+ros2 launch future_window_ik future_window_ik_generate_self_collision_dataset.launch.py \
+  output_h5:=../self_collision_ws3_200.h5 \
+  stage:=probabilities
+```
+
 ## Visualize All IK Solutions for One Task Point
 
 After building and sourcing the workspace, visualize every finite IK solution

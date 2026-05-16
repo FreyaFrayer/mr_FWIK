@@ -4,3 +4,5 @@ panda_test/scripts/__pycache__/
 __pycache__/
 *.pyc
 ik_solutions_*.h5
+ik_edge_collision_dataset_*.h5
+self_collision_ws3_*.h5
