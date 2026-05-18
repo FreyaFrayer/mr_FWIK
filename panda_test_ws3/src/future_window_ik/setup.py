@@ -33,6 +33,7 @@ setup(
             "future_window_ik_visualization = future_window_ik.visualization_node:main",
             "future_window_ik_visualize_ik_solutions_h5 = future_window_ik.ik_solutions_h5_visualization_node:main",
             "future_window_ik_visualize_collision_edge_h5 = future_window_ik.collision_edge_h5_visualization_node:main",
+            "future_window_ik_convert_edge_angles_to_points = future_window_ik.angle_to_joint_points_node:main",
         ],
     },
 )

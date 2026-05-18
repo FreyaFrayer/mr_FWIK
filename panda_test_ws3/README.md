@@ -208,8 +208,8 @@ samples in the dataset.
 
 ## Self-Collision Risk Dataset
 
-Generate the edge-level Pilz PTP self-collision table and the ws3 candidate
-risk labels from `task_point_dataset_200.h5` and `ik_solutions_200.h5`:
+Generate the edge-level Pilz PTP self-collision table from
+`task_point_dataset_200.h5` and `ik_solutions_200.h5`:
 
 ```bash
 ros2 launch future_window_ik future_window_ik_generate_self_collision_dataset.launch.py \
@@ -221,9 +221,10 @@ ros2 launch future_window_ik future_window_ik_generate_self_collision_dataset.la
   overwrite:=true
 ```
 
-The output contains `/edge_collision_dataset` with fields
-`sample_id,from_task_point_id,to_task_point_id,from_ik_id,to_ik_id,edge_collision_status`
-and `/candidate_collision_probability` with fields
+The default output writes `/edge_collision_dataset` with fields
+`sample_id,from_task_point_id,to_task_point_id,from_ik_id,to_ik_id,edge_collision_status`.
+To also aggregate ws3 candidate risk labels from the edge table, pass
+`stage:=all`; this writes `/candidate_collision_probability` with fields
 `sample_id,task_point_id,current_ik_id,num_total_paths,num_collision_paths,collision_probability`.
 For `window_size:=3` and 200 IK candidates, `num_total_paths` is `200^3 =
 8000000`.

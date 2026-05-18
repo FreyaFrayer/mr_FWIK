@@ -82,6 +82,7 @@ def _moveit_params(context):
 def _launch_setup(context, *args, **kwargs):
     window_size = LaunchConfiguration("window_size").perform(context)
     num_solutions = LaunchConfiguration("num_solutions").perform(context)
+    sample_start = str(LaunchConfiguration("sample_start").perform(context)).strip()
     cli_args = [
         "--dataset-path",
         LaunchConfiguration("dataset_path").perform(context),
@@ -128,6 +129,8 @@ def _launch_setup(context, *args, **kwargs):
         "--progress-interval-s",
         LaunchConfiguration("progress_interval_s").perform(context),
     ]
+    if sample_start:
+        cli_args.extend(["--sample-start", sample_start])
     if _as_bool(LaunchConfiguration("overwrite").perform(context)):
         cli_args.append("--overwrite")
     if _as_bool(LaunchConfiguration("resume").perform(context)):
@@ -172,6 +175,7 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("window_size", default_value="3"),
             DeclareLaunchArgument("task_num", default_value="0"),
             DeclareLaunchArgument("sample_num", default_value="0"),
+            DeclareLaunchArgument("sample_start", default_value=""),
             DeclareLaunchArgument("sample_start_index", default_value="0"),
             DeclareLaunchArgument("sample_limit", default_value="0"),
             DeclareLaunchArgument("num_solutions", default_value="200"),
@@ -180,7 +184,7 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("group", default_value="panda_arm"),
             DeclareLaunchArgument("tip_link", default_value="panda_link8"),
             DeclareLaunchArgument("interpolation_steps", default_value="6"),
-            DeclareLaunchArgument("stage", default_value="all"),
+            DeclareLaunchArgument("stage", default_value="edges"),
             DeclareLaunchArgument("planning_failure_policy", default_value="collision"),
             DeclareLaunchArgument("invalid_candidate_policy", default_value="collision"),
             DeclareLaunchArgument("unknown_state_policy", default_value="error"),

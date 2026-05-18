@@ -9,9 +9,9 @@ The output follows the design in ``self_collision_risk_dataset_design.md``:
 
 For every adjacent task-point pair, the script plans every IK-to-IK edge with
 Pilz PTP and records whether the endpoint states or interpolated execution path
-self-collide. Candidate probabilities are then computed from the edge table by
-counting collision-free paths with a small dynamic program; no path-level table
-is materialized.
+self-collide. Candidate probabilities can optionally be computed from the edge
+table by counting collision-free paths with a small dynamic program; no
+path-level table is materialized.
 """
 
 from __future__ import annotations
@@ -842,8 +842,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help=(
-            "Read only the first N samples from the dataset. 0 means disabled. "
-            "When set, this overrides --sample-start-index/--sample-limit."
+            "Read N samples from --sample-start/--sample-start-index. "
+            "0 means disabled and --sample-limit is used."
+        ),
+    )
+    parser.add_argument(
+        "--sample-start",
+        type=int,
+        default=None,
+        help=(
+            "Zero-based start sample index. Alias for --sample-start-index; "
+            "takes precedence when set."
         ),
     )
     parser.add_argument("--sample-start-index", type=int, default=0)
@@ -867,8 +876,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--stage",
         choices=("all", "edges", "probabilities"),
-        default="all",
-        help="Run only edge generation, only probability aggregation, or both.",
+        default="edges",
+        help=(
+            "Run edge generation, probability aggregation, or both. Default: edges. "
+            "Use --stage all or --with-probabilities to also write probabilities."
+        ),
+    )
+    parser.add_argument(
+        "--with-probabilities",
+        action="store_true",
+        help=(
+            "Also aggregate /candidate_collision_probability after edge generation. "
+            "Default is off."
+        ),
     )
     parser.add_argument(
         "--planning-failure-policy",
@@ -936,11 +956,14 @@ def _shape_from_args(
     sample_num = int(args.sample_num)
     if sample_num < 0:
         raise ValueError(f"sample_num must be non-negative, got {sample_num}")
+    sample_start = (
+        int(args.sample_start)
+        if args.sample_start is not None
+        else int(args.sample_start_index)
+    )
     if sample_num > 0:
-        sample_start = 0
         sample_limit = sample_num
     else:
-        sample_start = int(args.sample_start_index)
         sample_limit = int(args.sample_limit)
     sample_end = _resolve_sample_end(
         sample_count=dataset.sample_count,
@@ -1097,6 +1120,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("unrecognized arguments: " + " ".join(str(value) for value in unknown))
     if bool(args.overwrite) and bool(args.resume):
         parser.error("--overwrite and --resume are mutually exclusive")
+    if bool(args.with_probabilities):
+        if str(args.stage) == "probabilities":
+            parser.error("--with-probabilities cannot be combined with --stage probabilities")
+        args.stage = "all"
     if str(args.stage) == "probabilities" and bool(args.overwrite):
         parser.error("--stage probabilities requires an existing edge dataset; do not use --overwrite")
 
