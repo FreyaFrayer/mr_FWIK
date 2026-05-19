@@ -15,7 +15,7 @@ setup(
         (os.path.join("share", package_name, "config"), glob("config/*.yaml")),
         (os.path.join("share", package_name, "launch"), glob("launch/*.launch.py")),
     ],
-    install_requires=["setuptools", "numpy"],
+    install_requires=["setuptools", "numpy", "h5py"],
     zip_safe=True,
     maintainer="you",
     maintainer_email="you@example.com",
@@ -25,7 +25,8 @@ setup(
     entry_points={
         "console_scripts": [
             "mcc_performance = mcc_performance.performance_node:main",
+            "mcc_pilz_summary_performance = mcc_performance.pilz_summary_performance_node:main",
+            "mcc_edge_filtered_performance = mcc_performance.edge_filtered_performance_node:main",
         ],
     },
 )
-

@@ -30,6 +30,7 @@ setup(
             "future_window_ik_select_from_database = future_window_ik.ik_database_selector_node:main",
             "future_window_ik_generate_self_collision_dataset = future_window_ik.self_collision_dataset_node:main",
             "future_window_ik_performance = future_window_ik.performance_node:main",
+            "future_window_ik_edge_collision_performance = future_window_ik.edge_collision_window_performance_node:main",
             "future_window_ik_visualization = future_window_ik.visualization_node:main",
             "future_window_ik_visualize_ik_solutions_h5 = future_window_ik.ik_solutions_h5_visualization_node:main",
             "future_window_ik_visualize_collision_edge_h5 = future_window_ik.collision_edge_h5_visualization_node:main",
