@@ -4,8 +4,8 @@ This workspace contains a ROS 2 Python package, `mcc_performance`, for measuring
 MoveIt Cartesian Controller behavior with:
 
 1. Trac-IK for each Cartesian task-point pose.
-2. OMPL RRTConnect for the joint-space path from the current configuration to
-   the selected IK solution.
+2. Pilz `PTP` for the joint-space path from the current configuration to the
+   selected IK solution in the Pilz summary benchmark.
 
 The benchmark reads `task_point_dataset.h5`, uses the sample initial joint
 configuration, truncates each sample to `task_num` task points, and writes:
@@ -32,6 +32,32 @@ ros2 launch mcc_performance mcc_performance.launch.py \
   task_num:=20 \
   output_csv:=mcc_task_001.csv
 ```
+
+Run the Pilz summary benchmark with explicit IK/Pilz selection mode:
+
+```bash
+ros2 launch mcc_performance mcc_pilz_summary_performance.launch.py \
+  dataset_path:=../task_point_dataset_200.h5 \
+  num_sample:=1 \
+  num_points:=20 \
+  mode:=retry
+```
+
+Pilz summary `mode` values:
+
+- `simple`: find one Trac-IK solution, then run one Pilz `PTP` plan.
+- `retry`: if Pilz fails, find a new IK solution and plan again until success
+  or `max_ik_attempts` attempts.
+- `nearest`: collect up to `max_ik_attempts` IK solutions first, sort them by
+  trapezoidal joint-time from the current state, then try Pilz from nearest to
+  farthest.
+
+The segment CSV records `calculation_time_s` for each segment as IK search plus
+all Pilz planning attempts, along with `planning_attempts`, `replan_count`, and
+candidate counts. The per-sample summary CSV records failure/success counts,
+`total_replan_count`, `replan_segment_count`, total IK find time, and successful
+segment execution totals/averages. The batch `execution_time_summary.csv` is
+updated after each sample with those same per-sample metrics.
 
 After each Trac-IK result, the benchmark checks self-collision. Colliding IK
 solutions are discarded and Trac-IK is retried with a new seed; all retry and

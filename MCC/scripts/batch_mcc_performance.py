@@ -10,7 +10,9 @@ The script runs one ROS 2 launch per sample, parses that run's performance CSV,
 and writes a checkpointed aggregate CSV:
 
     sample_id,1,2,...,200
-    total_execution_time_s,<time>,<time>,...
+    total_replan_count,<count>,<count>,...
+    ...
+    successful_execution_time_avg_s,<time>,<time>,...
 """
 
 from __future__ import annotations
@@ -23,6 +25,18 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Sequence
+
+
+SUMMARY_METRIC_ROWS = [
+    "total_replan_count",
+    "replan_segment_count",
+    "failed_segment_count",
+    "successful_segment_count",
+    "total_find_time_s",
+    "successful_execution_time_sum_s",
+    "successful_execution_time_avg_s",
+    "total_execution_time_s",
+]
 
 
 def _now_str() -> str:
@@ -72,35 +86,158 @@ def _format_float(value: float | str | None) -> str:
     return f"{number:.12g}"
 
 
-def _read_total_execution_time(csv_path: Path) -> float:
+def _read_sample_metrics(csv_path: Path) -> Dict[str, float]:
     with csv_path.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
+    if not rows:
+        raise ValueError(f"No rows in {csv_path}")
 
-    last_total = math.nan
-    execution_sum = 0.0
-    saw_execution = False
+    metrics = _metrics_from_rows(rows)
+    detail_csv = csv_path.with_name(f"{csv_path.stem}_segments.csv")
+    if detail_csv.exists():
+        with detail_csv.open(newline="", encoding="utf-8") as handle:
+            detail_rows = list(csv.DictReader(handle))
+        detail_metrics = _metrics_from_rows(detail_rows)
+        for key, value in detail_metrics.items():
+            metrics[key] = value
+
+    if "total_execution_time_s" not in metrics:
+        if "successful_execution_time_sum_s" in metrics:
+            metrics["total_execution_time_s"] = metrics["successful_execution_time_sum_s"]
+        else:
+            raise ValueError(
+                f"No total_execution_time_s or successful_execution_time_sum_s in {csv_path}"
+            )
+    if "successful_execution_time_sum_s" not in metrics:
+        metrics["successful_execution_time_sum_s"] = metrics["total_execution_time_s"]
+    if (
+        "successful_execution_time_avg_s" not in metrics
+        and metrics.get("successful_segment_count", 0.0) > 0.0
+    ):
+        metrics["successful_execution_time_avg_s"] = (
+            metrics["successful_execution_time_sum_s"] / metrics["successful_segment_count"]
+        )
+
+    for key in ("total_replan_count", "replan_segment_count"):
+        metrics.setdefault(key, 0.0)
+    return metrics
+
+
+def _metrics_from_rows(rows: Sequence[dict[str, str]]) -> Dict[str, float]:
+    if not rows:
+        return {}
+
+    if any("task_point_index" in row for row in rows):
+        return _metrics_from_segment_rows(rows)
+
+    row = rows[-1]
+    metrics: Dict[str, float] = {}
+    _copy_metric(row, metrics, "total_replan_count")
+    _copy_metric(row, metrics, "replan_segment_count")
+    _copy_metric(row, metrics, "failed_segment_count")
+    _copy_metric(row, metrics, "successful_segment_count")
+    _copy_metric(row, metrics, "successful_execution_time_sum_s")
+    _copy_metric(row, metrics, "successful_execution_time_avg_s")
+    _copy_metric(row, metrics, "total_execution_time_s")
+
+    if "failed_segment_count" not in metrics:
+        ik_failures = _first_finite(row, ("ik_failure_count",))
+        planning_failures = _first_finite(row, ("planning_failure_count",))
+        if ik_failures is not None or planning_failures is not None:
+            metrics["failed_segment_count"] = float(ik_failures or 0.0) + float(
+                planning_failures or 0.0
+            )
+
+    total_find = _first_finite(row, ("total_find_time_s", "ik_time_sum_s", "find_time_sum_s"))
+    if total_find is not None:
+        metrics["total_find_time_s"] = float(total_find)
+
+    if "successful_execution_time_sum_s" not in metrics and "total_execution_time_s" in metrics:
+        metrics["successful_execution_time_sum_s"] = metrics["total_execution_time_s"]
+    if "successful_segment_count" not in metrics:
+        num_points = _first_finite(row, ("num_points",))
+        failed = metrics.get("failed_segment_count")
+        if num_points is not None and failed is not None:
+            metrics["successful_segment_count"] = max(0.0, float(num_points) - float(failed))
+    if (
+        "successful_execution_time_avg_s" not in metrics
+        and metrics.get("successful_segment_count", 0.0) > 0.0
+        and "successful_execution_time_sum_s" in metrics
+    ):
+        metrics["successful_execution_time_avg_s"] = (
+            metrics["successful_execution_time_sum_s"] / metrics["successful_segment_count"]
+        )
+    return metrics
+
+
+def _metrics_from_segment_rows(rows: Sequence[dict[str, str]]) -> Dict[str, float]:
+    total_replan_count = 0.0
+    replan_segment_count = 0.0
+    failed_segment_count = 0.0
+    successful_segment_count = 0.0
+    total_find_time_s = 0.0
+    successful_execution_time_sum_s = 0.0
+
     for row in rows:
-        raw_total = str(row.get("total_execution_time_s", "")).strip()
-        if raw_total:
-            last_total = float(raw_total)
+        execution_status = str(row.get("execution_status", "")).strip().lower()
+        execution_time = _first_finite(row, ("execution_time_s",))
+        if execution_time is not None and execution_status in {"", "ok", "success"}:
+            successful_segment_count += 1.0
+            successful_execution_time_sum_s += float(execution_time)
+        else:
+            failed_segment_count += 1.0
 
-        raw_execution = str(row.get("execution_time_s", "")).strip()
-        if raw_execution:
-            execution_sum += float(raw_execution)
-            saw_execution = True
+        replan_count = _first_finite(row, ("replan_count",))
+        if replan_count is not None:
+            total_replan_count += float(replan_count)
+            if float(replan_count) > 0.0:
+                replan_segment_count += 1.0
 
-    if math.isfinite(last_total):
-        return float(last_total)
-    if saw_execution:
-        return float(execution_sum)
-    raise ValueError(f"No total_execution_time_s or execution_time_s values in {csv_path}")
+        find_time = _first_finite(row, ("ik_time_s", "find_time_s", "calculation_time_s"))
+        if find_time is not None:
+            total_find_time_s += float(find_time)
+
+    metrics = {
+        "total_replan_count": total_replan_count,
+        "replan_segment_count": replan_segment_count,
+        "failed_segment_count": failed_segment_count,
+        "successful_segment_count": successful_segment_count,
+        "total_find_time_s": total_find_time_s,
+        "successful_execution_time_sum_s": successful_execution_time_sum_s,
+        "total_execution_time_s": successful_execution_time_sum_s,
+    }
+    if successful_segment_count > 0.0:
+        metrics["successful_execution_time_avg_s"] = (
+            successful_execution_time_sum_s / successful_segment_count
+        )
+    return metrics
+
+
+def _copy_metric(row: dict[str, str], metrics: Dict[str, float], key: str) -> None:
+    value = _first_finite(row, (key,))
+    if value is not None:
+        metrics[key] = float(value)
+
+
+def _first_finite(row: dict[str, str], keys: Sequence[str]) -> float | None:
+    for key in keys:
+        raw = str(row.get(key, "")).strip()
+        if not raw:
+            continue
+        try:
+            value = float(raw)
+        except Exception:
+            continue
+        if math.isfinite(value):
+            return float(value)
+    return None
 
 
 def _write_summary_csv(
     *,
     summary_csv: Path,
     sample_indices: Sequence[int],
-    totals_by_sample: Dict[int, float],
+    metrics_by_sample: Dict[int, Dict[str, float]],
 ) -> None:
     _ensure_dir(summary_csv.parent)
     data_ids = [int(index) + 1 for index in sample_indices]
@@ -108,12 +245,18 @@ def _write_summary_csv(
     with summary_csv.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["sample_id", *[str(data_id) for data_id in data_ids]])
-        writer.writerow(
-            [
-                "total_execution_time_s",
-                *[_format_float(totals_by_sample.get(int(sample_index), "")) for sample_index in sample_indices],
-            ]
-        )
+        for metric_name in SUMMARY_METRIC_ROWS:
+            writer.writerow(
+                [
+                    metric_name,
+                    *[
+                        _format_float(
+                            metrics_by_sample.get(int(sample_index), {}).get(metric_name, "")
+                        )
+                        for sample_index in sample_indices
+                    ],
+                ]
+            )
 
 
 def _run_one_launch(
@@ -125,6 +268,7 @@ def _run_one_launch(
     log_file: Path | None,
     sample_index: int,
     task_num: int,
+    mode: str,
     extra_launch_args: Sequence[str],
     dry_run: bool,
 ) -> int:
@@ -135,10 +279,14 @@ def _run_one_launch(
         str(launch_file),
         f"dataset_path:={str(dataset_path)}",
         f"output_csv:={str(output_csv)}",
-        f"task_num:={int(task_num)}",
         f"sample_start_index:={int(sample_index)}",
-        "sample_limit:=1",
     ]
+    if "pilz_summary" in str(launch_file):
+        cmd.extend([f"num_points:={int(task_num)}", "num_sample:=1"])
+    else:
+        cmd.extend([f"task_num:={int(task_num)}", "sample_limit:=1"])
+    if str(mode).strip():
+        cmd.append(f"mode:={str(mode).strip()}")
     cmd.extend(str(arg) for arg in extra_launch_args if str(arg).strip())
 
     print(f"[batch] command: {' '.join(cmd)}")
@@ -175,6 +323,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="HDF5 dataset path. Default is correct when running from MCC/.",
     )
     parser.add_argument("--task-num", type=int, default=20, help="Task points per sample.")
+    parser.add_argument(
+        "--mode",
+        choices=("simple", "retry", "nearest"),
+        default="",
+        help=(
+            "Forward MCC Pilz mode to launch as mode:=<value>. "
+            "Use with mcc_pilz_summary_performance.launch.py."
+        ),
+    )
     parser.add_argument(
         "--sample-start-index",
         type=int,
@@ -277,7 +434,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     extra_launch_args = [part for part in str(args.extra).split() if part.strip()]
     extra_launch_args.extend(part for part in args.launch_args if part != "--")
 
-    totals_by_sample: Dict[int, float] = {}
+    metrics_by_sample: Dict[int, Dict[str, float]] = {}
     total_runs = len(sample_indices)
     completed = 0
 
@@ -288,13 +445,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"  output_root        = {output_root}")
     print(f"  summary_csv        = {summary_csv}")
     print(f"  per-run logs       = {'disabled' if args.no_logs else log_root}")
+    if str(args.mode).strip():
+        print(f"  mode               = {args.mode}")
     if extra_launch_args:
         print(f"  extra launch args  = {extra_launch_args}")
 
     _write_summary_csv(
         summary_csv=summary_csv,
         sample_indices=sample_indices,
-        totals_by_sample=totals_by_sample,
+        metrics_by_sample=metrics_by_sample,
     )
 
     for sample_index in sample_indices:
@@ -307,13 +466,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if output_csv.exists() and not args.force:
             try:
-                total_s = _read_total_execution_time(output_csv)
-                totals_by_sample[int(sample_index)] = total_s
-                print(f"[batch] reuse existing CSV: {output_csv} total={total_s:.12g}")
+                sample_metrics = _read_sample_metrics(output_csv)
+                metrics_by_sample[int(sample_index)] = sample_metrics
+                print(
+                    f"[batch] reuse existing CSV: {output_csv} "
+                    f"success_total={sample_metrics.get('successful_execution_time_sum_s', math.nan):.12g} "
+                    f"replans={sample_metrics.get('total_replan_count', 0):.12g} "
+                    f"failed_segments={sample_metrics.get('failed_segment_count', math.nan):.12g}"
+                )
                 _write_summary_csv(
                     summary_csv=summary_csv,
                     sample_indices=sample_indices,
-                    totals_by_sample=totals_by_sample,
+                    metrics_by_sample=metrics_by_sample,
                 )
                 continue
             except Exception as exc:
@@ -327,6 +491,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             log_file=log_file,
             sample_index=int(sample_index),
             task_num=task_num,
+            mode=str(args.mode),
             extra_launch_args=extra_launch_args,
             dry_run=bool(args.dry_run),
         )
@@ -339,7 +504,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _write_summary_csv(
                     summary_csv=summary_csv,
                     sample_indices=sample_indices,
-                    totals_by_sample=totals_by_sample,
+                    metrics_by_sample=metrics_by_sample,
                 )
                 return rc
             continue
@@ -348,9 +513,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             continue
 
         try:
-            total_s = _read_total_execution_time(output_csv)
-            totals_by_sample[int(sample_index)] = total_s
-            print(f"[batch] {completed}/{total_runs} DONE @ {_now_str()} | task={data_id} total={total_s:.12g}")
+            sample_metrics = _read_sample_metrics(output_csv)
+            metrics_by_sample[int(sample_index)] = sample_metrics
+            print(
+                f"[batch] {completed}/{total_runs} DONE @ {_now_str()} | task={data_id} "
+                f"success_total={sample_metrics.get('successful_execution_time_sum_s', math.nan):.12g} "
+                f"success_avg={sample_metrics.get('successful_execution_time_avg_s', math.nan):.12g} "
+                f"replans={sample_metrics.get('total_replan_count', 0):.12g} "
+                f"failed_segments={sample_metrics.get('failed_segment_count', math.nan):.12g}"
+            )
         except Exception as exc:
             print(f"[batch][ERROR] failed to parse {output_csv}: {exc}", file=sys.stderr)
             if not args.keep_going:
@@ -359,7 +530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _write_summary_csv(
                 summary_csv=summary_csv,
                 sample_indices=sample_indices,
-                totals_by_sample=totals_by_sample,
+                metrics_by_sample=metrics_by_sample,
             )
 
     print(f"\n[batch] summary CSV written: {summary_csv}")
@@ -369,4 +540,3 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

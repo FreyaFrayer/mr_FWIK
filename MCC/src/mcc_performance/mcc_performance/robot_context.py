@@ -44,7 +44,9 @@ class RobotContext:
     joint_names: Sequence[str]
     joint_limits: Sequence[JointLimit]
     collision_checker: Optional[Callable[[Any], Optional[bool]]] = None
+    path_validity_checker: Optional[Callable[[Any, str], Optional[bool]]] = None
     collision_checker_reason: str = ""
+    path_validity_checker_reason: str = ""
 
     @property
     def dof(self) -> int:
@@ -104,9 +106,12 @@ def load_robot_context(
         joint_names=joint_names,
         joint_limits=joint_limits,
     )
-    collision_checker, reason = build_state_collision_checker(ctx_without_collision)
+    collision_checker, collision_reason = build_state_collision_checker(ctx_without_collision)
+    path_validity_checker, path_reason = build_path_validity_checker(ctx_without_collision)
     if collision_checker is None and require_collision_checker:
-        raise RuntimeError("Self-collision checker is required but unavailable: " + str(reason))
+        raise RuntimeError(
+            "Self-collision checker is required but unavailable: " + str(collision_reason)
+        )
 
     return RobotContext(
         moveit_py=moveit_py,
@@ -116,7 +121,9 @@ def load_robot_context(
         joint_names=joint_names,
         joint_limits=joint_limits,
         collision_checker=collision_checker,
-        collision_checker_reason=str(reason),
+        path_validity_checker=path_validity_checker,
+        collision_checker_reason=str(collision_reason),
+        path_validity_checker_reason=str(path_reason),
     )
 
 
@@ -180,57 +187,132 @@ def compute_jacobian(state: Any, ctx: RobotContext) -> np.ndarray:
 
 
 def build_state_collision_checker(ctx: RobotContext) -> Tuple[Optional[Callable[[Any], Optional[bool]]], str]:
-    psm = None
-    for attr_name in ("get_planning_scene_monitor", "getPlanningSceneMonitor", "planning_scene_monitor"):
-        try:
-            attr = getattr(ctx.moveit_py, attr_name)
-            psm = attr() if callable(attr) else attr
-            if psm is not None:
-                break
-        except Exception:
-            continue
-
+    psm = _get_planning_scene_monitor(ctx)
     if psm is None:
         return None, "planning_scene_monitor is not available from MoveItPy"
 
     def _check(state: Any) -> Optional[bool]:
         state.update()
+        return _query_state_collision_with_monitor(psm, state=state, group=ctx.group)
 
-        flag = _query_state_collision_on_target(psm, state=state, group=ctx.group)
+    return _check, ""
+
+
+def build_path_validity_checker(
+    ctx: RobotContext,
+) -> Tuple[Optional[Callable[[Any, str], Optional[bool]]], str]:
+    psm = _get_planning_scene_monitor(ctx)
+    if psm is None:
+        return None, "planning_scene_monitor is not available from MoveItPy"
+
+    def _check(trajectory: Any, group: str) -> Optional[bool]:
+        if trajectory is None:
+            return None
+        return _query_path_validity_with_monitor(
+            psm,
+            trajectory=trajectory,
+            group=str(group),
+        )
+
+    return _check, ""
+
+
+def _get_planning_scene_monitor(ctx: RobotContext) -> Any | None:
+    for attr_name in ("get_planning_scene_monitor", "getPlanningSceneMonitor", "planning_scene_monitor"):
+        try:
+            attr = getattr(ctx.moveit_py, attr_name)
+            psm = attr() if callable(attr) else attr
+            if psm is not None:
+                return psm
+        except Exception:
+            continue
+    return None
+
+
+def _query_state_collision_with_monitor(
+    psm: Any,
+    *,
+    state: Any,
+    group: str,
+) -> Optional[bool]:
+    flag = _query_state_collision_on_target(psm, state=state, group=group)
+    if flag is not None:
+        return bool(flag)
+
+    for lock_name in ("read_only", "readOnly", "locked_planning_scene_ro", "lockedPlanningSceneRO"):
+        lock_fn = getattr(psm, lock_name, None)
+        if lock_fn is None:
+            continue
+        try:
+            lock = lock_fn()
+        except Exception:
+            continue
+        try:
+            with lock as scene:
+                flag = _query_state_collision_on_target(scene, state=state, group=group)
+                if flag is not None:
+                    return bool(flag)
+        except Exception:
+            continue
+
+    for getter_name in ("get_planning_scene", "getPlanningScene", "planning_scene"):
+        try:
+            getter = getattr(psm, getter_name)
+            scene = getter() if callable(getter) else getter
+        except Exception:
+            continue
+        if scene is None:
+            continue
+        flag = _query_state_collision_on_target(scene, state=state, group=group)
         if flag is not None:
             return bool(flag)
 
-        for lock_name in ("read_only", "readOnly", "locked_planning_scene_ro", "lockedPlanningSceneRO"):
-            lock_fn = getattr(psm, lock_name, None)
-            if lock_fn is None:
-                continue
-            try:
-                lock = lock_fn()
-            except Exception:
-                continue
-            try:
-                with lock as scene:
-                    flag = _query_state_collision_on_target(scene, state=state, group=ctx.group)
-                    if flag is not None:
-                        return bool(flag)
-            except Exception:
-                continue
+    return None
 
-        for getter_name in ("get_planning_scene", "getPlanningScene", "planning_scene"):
-            try:
-                getter = getattr(psm, getter_name)
-                scene = getter() if callable(getter) else getter
-            except Exception:
-                continue
-            if scene is None:
-                continue
-            flag = _query_state_collision_on_target(scene, state=state, group=ctx.group)
-            if flag is not None:
-                return bool(flag)
 
-        return None
+def _query_path_validity_with_monitor(
+    psm: Any,
+    *,
+    trajectory: Any,
+    group: str,
+) -> Optional[bool]:
+    valid = _query_path_validity_on_target(psm, trajectory=trajectory, group=group)
+    if valid is not None:
+        return bool(valid)
 
-    return _check, ""
+    for lock_name in ("read_only", "readOnly", "locked_planning_scene_ro", "lockedPlanningSceneRO"):
+        lock_fn = getattr(psm, lock_name, None)
+        if lock_fn is None:
+            continue
+        try:
+            lock = lock_fn()
+        except Exception:
+            continue
+        try:
+            with lock as scene:
+                valid = _query_path_validity_on_target(
+                    scene,
+                    trajectory=trajectory,
+                    group=group,
+                )
+                if valid is not None:
+                    return bool(valid)
+        except Exception:
+            continue
+
+    for getter_name in ("get_planning_scene", "getPlanningScene", "planning_scene"):
+        try:
+            getter = getattr(psm, getter_name)
+            scene = getter() if callable(getter) else getter
+        except Exception:
+            continue
+        if scene is None:
+            continue
+        valid = _query_path_validity_on_target(scene, trajectory=trajectory, group=group)
+        if valid is not None:
+            return bool(valid)
+
+    return None
 
 
 def _resolve_panda_urdf_path() -> Path:
@@ -366,6 +448,55 @@ def _query_state_collision_on_target(target: Any, *, state: Any, group: str) -> 
                 continue
             if flag is not None:
                 return bool(flag)
+    return None
+
+
+def _query_path_validity_on_target(
+    target: Any,
+    *,
+    trajectory: Any,
+    group: str,
+) -> Optional[bool]:
+    for method_name in ("is_path_valid", "isPathValid"):
+        fn = getattr(target, method_name, None)
+        if fn is None:
+            continue
+        candidates = [
+            ((trajectory, str(group)), {}),
+            ((trajectory,), {}),
+            ((), {"robot_trajectory": trajectory, "group_name": str(group)}),
+            ((), {"robot_trajectory": trajectory, "joint_model_group_name": str(group)}),
+            ((), {"trajectory": trajectory, "group_name": str(group)}),
+            ((), {"trajectory": trajectory, "group": str(group)}),
+            ((), {"path": trajectory, "group_name": str(group)}),
+            ((), {"robot_trajectory": trajectory}),
+            ((), {"trajectory": trajectory}),
+        ]
+        for args, kwargs in candidates:
+            try:
+                flag = _normalize_validity_result(fn(*args, **kwargs))
+            except TypeError:
+                continue
+            except Exception:
+                continue
+            if flag is not None:
+                return bool(flag)
+    return None
+
+
+def _normalize_validity_result(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return bool(int(value))
+    if isinstance(value, tuple) and value:
+        return _normalize_validity_result(value[0])
+    for attr_name in ("valid", "is_valid", "success", "ok"):
+        try:
+            if hasattr(value, attr_name):
+                return _normalize_validity_result(getattr(value, attr_name))
+        except Exception:
+            continue
     return None
 
 

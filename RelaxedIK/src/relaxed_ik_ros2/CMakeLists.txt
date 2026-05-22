@@ -16,7 +16,7 @@ if(RELAXED_IK_BUILD_CORE)
   endif()
 
   add_custom_target(relaxed_ik_core ALL
-    COMMAND ${CARGO_EXECUTABLE} build --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/relaxed_ik_core/Cargo.toml
+    COMMAND ${CARGO_EXECUTABLE} build --quiet --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/relaxed_ik_core/Cargo.toml
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/relaxed_ik_core
     COMMENT "Building relaxed_ik_core Rust shared library"
     VERBATIM
@@ -32,7 +32,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 )
 
 install(
-  DIRECTORY launch relaxed_ik_core rviz
+  DIRECTORY launch relaxed_ik_core rviz config
   DESTINATION share/${PROJECT_NAME}
   PATTERN "target" EXCLUDE
 )
@@ -40,6 +40,7 @@ install(
 install(
   PROGRAMS
     scripts/relaxed_ik_rust.py
+    scripts/relaxed_ik_batch_performance.py
     scripts/rviz_viewer.py
     scripts/keyboard_input.py
   DESTINATION lib/${PROJECT_NAME}

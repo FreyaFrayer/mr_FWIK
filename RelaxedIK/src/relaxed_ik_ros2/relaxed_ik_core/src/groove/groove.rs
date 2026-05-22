@@ -1,4 +1,3 @@
-use crate::groove::gradient::{ForwardFiniteDiff, CentralFiniteDiff, GradientFinder, ForwardFiniteDiffImmutable, CentralFiniteDiffImmutable, GradientFinderImmutable};
 use crate::groove::vars::{RelaxedIKVars};
 use optimization_engine::{constraints::*, panoc::*, *};
 use crate::groove::objective_master::ObjectiveMaster;
@@ -36,7 +35,7 @@ impl OptimizationEngineOpen {
         // let mut panoc = PANOCOptimizer::new(problem, &mut self.cache);
 
         // Invoke the solver
-        let status = panoc.solve(x);
+        let _status = panoc.solve(x);
 
         // println!("Panoc status: {:#?}", status);
         // println!("Panoc solution: {:#?}", x);

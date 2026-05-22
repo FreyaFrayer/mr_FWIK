@@ -12,8 +12,14 @@
 - `mcc_performance/pilz_summary_performance_node.py`
   - 默认 `num_sample=50`、`num_points=20`。
   - TRAC-IK 求解，Pilz `PTP` 执行。
+  - 新增 `mode`：`simple` 保持单 IK + 单 Pilz；`retry` 在 Pilz 失败后重找 IK 并重规划；`nearest` 先收集最多 100 个 IK 解，用梯形关节时间排序后依次 Pilz。
   - 碰撞不报错，只记录 `ik_col`、`path_col`、`segment_collision`。
-  - 输出 summary CSV 和可选 segment 明细 CSV。
+  - `path_col` 优先使用 MoveIt PlanningScene 的 `is_path_valid` 检查 Pilz 返回的原始 RobotTrajectory；API 不可用时才回退到旧的 waypoint 插值自碰撞检查。
+  - 输出 summary CSV 和可选 segment 明细 CSV，记录段计算耗时、规划尝试数、总重规划次数、出现重规划的段数、失败/成功段数、找解耗时和成功段执行时间统计。
+
+- `scripts/batch_mcc_performance.py`
+  - `execution_time_summary.csv` 改为每个指标一行、每个 sample 一列。
+  - 每个 sample 跑完或复用已有 CSV 后立即刷新 `total_replan_count`、`replan_segment_count`、`failed_segment_count`、`successful_segment_count`、`total_find_time_s`、`successful_execution_time_sum_s`、`successful_execution_time_avg_s`。
 
 - `launch/mcc_pilz_summary_performance.launch.py`
   - 新增 Pilz/PTP 性能测试 launch。
@@ -61,7 +67,8 @@ source install/setup.bash
 ```bash
 ros2 launch mcc_performance mcc_pilz_summary_performance.launch.py \
   num_sample:=50 \
-  num_points:=20
+  num_points:=20 \
+  mode:=simple
 ```
 
 edge collision 过滤版本：

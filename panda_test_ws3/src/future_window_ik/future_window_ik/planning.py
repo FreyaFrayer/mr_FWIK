@@ -18,6 +18,7 @@ class JointPlanResult:
     final_joint_positions: Sequence[float]
     note: str = ""
     trajectory_msg: Any | None = None
+    trajectory: Any | None = None
 
 
 class JointTargetPlanner:
@@ -105,6 +106,7 @@ class JointTargetPlanner:
             planning_elapsed_s=planning_elapsed_s,
             final_joint_positions=[float(v) for v in q_next],
             trajectory_msg=trajectory_msg,
+            trajectory=trajectory,
         )
 
 

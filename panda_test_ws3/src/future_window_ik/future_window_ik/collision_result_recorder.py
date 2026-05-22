@@ -130,7 +130,7 @@ def evaluate_execution_self_collision(
     ik_col = 1 if goal_col is True else 0
     path_col = 0
 
-    if start_col is False and goal_col is False:
+    if start_col is False and goal_col is False and plan.status == "ok":
         path_col = 1 if _path_has_self_collision(
             ctx=ctx,
             plan=plan,
@@ -151,6 +151,45 @@ def _state_self_colliding(ctx: RobotContext, q: Sequence[float]) -> bool | None:
 
 
 def _path_has_self_collision(
+    *,
+    ctx: RobotContext,
+    plan: JointPlanResult,
+    start_q: Sequence[float],
+    goal_q: Sequence[float],
+    interpolation_steps: int,
+) -> bool:
+    planning_scene_valid = _path_is_valid_with_planning_scene(ctx, plan)
+    if planning_scene_valid is not None:
+        return not bool(planning_scene_valid)
+    return _sampled_path_has_self_collision(
+        ctx=ctx,
+        plan=plan,
+        start_q=start_q,
+        goal_q=goal_q,
+        interpolation_steps=interpolation_steps,
+    )
+
+
+def _path_is_valid_with_planning_scene(
+    ctx: RobotContext,
+    plan: JointPlanResult,
+) -> bool | None:
+    checker = getattr(ctx, "path_validity_checker", None)
+    if checker is None:
+        return None
+    trajectory = getattr(plan, "trajectory", None)
+    if trajectory is None:
+        return None
+    try:
+        value = checker(trajectory, str(ctx.group))
+    except Exception:
+        return None
+    if value is None:
+        return None
+    return bool(value)
+
+
+def _sampled_path_has_self_collision(
     *,
     ctx: RobotContext,
     plan: JointPlanResult,

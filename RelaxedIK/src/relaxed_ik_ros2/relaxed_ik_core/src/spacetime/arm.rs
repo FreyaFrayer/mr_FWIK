@@ -1,5 +1,5 @@
 use nalgebra;
-use nalgebra::{Vector3, Vector6, UnitQuaternion, Unit, Matrix, DMatrix, DVector, ArrayStorage};
+use nalgebra::{DMatrix, UnitQuaternion, Vector3, Vector6};
 use num::clamp;
 
 #[derive(Clone, Debug)]

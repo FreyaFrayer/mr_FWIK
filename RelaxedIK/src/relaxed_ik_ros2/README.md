@@ -55,3 +55,19 @@ Keyboard velocity input is available after the launch:
 ```bash
 ros2 run relaxed_ik_ros2 keyboard_input.py
 ```
+
+## Batch benchmark
+
+```bash
+cd /Users/freya/Desktop/data_window/00/RelaxedIK
+source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install
+source install/setup.bash
+ros2 launch relaxed_ik_ros2 batch_performance.launch.py
+```
+
+The benchmark defaults to `../task_point_dataset_200.h5`, `num_sample:=200`,
+and `num_points:=20`. It records per-point RelaxedIK solve time, sums the
+sample execution time from Pilz PTP trajectory durations, and logs
+`start_col`, `goal_col`, `path_col`, and `segment_collision` without treating
+self-collision as an error.

@@ -1,7 +1,4 @@
 use std::env;
-use std::fs::File;
-use std::io::prelude::*;
-use std::fs::read_dir;
 use path_slash::PathBufExt;
 
 pub fn get_path_to_src() -> String {
