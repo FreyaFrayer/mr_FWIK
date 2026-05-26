@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>future_window_pipeline</name>
+  <version>0.1.0</version>
+  <description>Resident three-stream FutureWindowIK pipeline benchmark.</description>
+
+  <maintainer email="you@example.com">you</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>moveit_configs_utils</exec_depend>
+  <exec_depend>moveit_py</exec_depend>
+  <exec_depend>moveit_resources_panda_description</exec_depend>
+  <exec_depend>moveit_resources_panda_moveit_config</exec_depend>
+  <exec_depend>pilz_industrial_motion_planner</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>relaxed_ik_ros2</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>trac_ik_kinematics_plugin</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
