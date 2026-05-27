@@ -51,6 +51,7 @@ class EdgeCollisionPredictor:
         )
 
         model_cls = _edge_collision_transformer_class(torch, nn)
+        self._torch_device = torch.device(self.device)
         self.model = model_cls(
             input_dim=int(model_config["input_dim"]),
             mode=self.mode,
@@ -59,7 +60,7 @@ class EdgeCollisionPredictor:
             num_layers=int(model_config["num_layers"]),
             dim_feedforward=int(model_config["dim_feedforward"]),
             dropout=float(model_config["dropout"]),
-        ).to(self.device)
+        ).to(self._torch_device)
         self.model.load_state_dict(checkpoint["model_state_dict"])
         self.model.eval()
 
@@ -72,13 +73,25 @@ class EdgeCollisionPredictor:
                 f"edge collision normalization must have 7 joints, "
                 f"got mean={self.mean.shape} std={self.std.shape}"
             )
+        self._mean_tensor = torch.as_tensor(
+            self.mean,
+            dtype=torch.float32,
+            device=self._torch_device,
+        )
+        self._std_tensor = torch.as_tensor(
+            self.std,
+            dtype=torch.float32,
+            device=self._torch_device,
+        )
+        self._edge_input_buffer = None
 
     def predict_edges(self, edges: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         edges = np.asarray(edges, dtype=np.float32)
         if edges.ndim != 3 or tuple(edges.shape[1:]) != (2, 7):
             raise ValueError(f"edges must have shape (N, 2, 7), got {edges.shape}")
-        x_norm = (edges - self.mean) / self.std
-        batch = self.torch.from_numpy(x_norm.astype(np.float32)).to(self.device)
+        if edges.shape[0] == 0:
+            return np.empty((0,), dtype=float), np.empty((0,), dtype=int)
+        batch = self._prepare_edge_batch(edges)
 
         with self.torch.inference_mode():
             logits = self.model(batch)
@@ -92,6 +105,30 @@ class EdgeCollisionPredictor:
             probs.detach().cpu().numpy().astype(float),
             labels.detach().cpu().numpy().astype(int),
         )
+
+    def _prepare_edge_batch(self, edges: np.ndarray) -> Any:
+        edges = np.ascontiguousarray(edges, dtype=np.float32)
+        batch = self._resident_edge_input(edges.shape[0])
+        source = self.torch.from_numpy(edges)
+        batch.copy_(source)
+        batch.sub_(self._mean_tensor).div_(self._std_tensor)
+        return batch
+
+    def _resident_edge_input(self, num_edges: int) -> Any:
+        capacity = int(num_edges)
+        current = self._edge_input_buffer
+        if current is not None and int(current.shape[0]) >= capacity:
+            return current[:capacity]
+
+        next_capacity = max(1, capacity)
+        if current is not None:
+            next_capacity = max(next_capacity, int(current.shape[0]) * 2)
+        self._edge_input_buffer = self.torch.empty(
+            (next_capacity, 2, 7),
+            dtype=self.torch.float32,
+            device=self._torch_device,
+        )
+        return self._edge_input_buffer[:capacity]
 
     def predict_edge(self, q_from: Sequence[float], q_to: Sequence[float]) -> tuple[float, int]:
         edge = np.stack(

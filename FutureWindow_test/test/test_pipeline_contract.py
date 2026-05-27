@@ -5,6 +5,7 @@ import tempfile
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
+import pytest
 
 from future_window_pipeline.pipeline_node import (
     STEP_COLUMNS,
@@ -86,6 +87,13 @@ def test_launch_enables_local_edge_collision_model_by_default() -> None:
 
     assert (REPO_ROOT / "model_92.pt").is_file()
     assert 'DeclareLaunchArgument("edge_collision", default_value="true")' in launch_text
+    assert 'DeclareLaunchArgument("edge_collision_prefill_paths", default_value="1")' in launch_text
+    assert 'DeclareLaunchArgument("edge_collision_chunk_paths", default_value="8")' in launch_text
+    assert (
+        'DeclareLaunchArgument("edge_collision_cache_max_edges", default_value="50000")'
+        in launch_text
+    )
+    assert 'DeclareLaunchArgument("col_win_size", default_value="2")' in launch_text
     assert 'default_value=_default_data_path("model_92.pt")' in launch_text
     assert "edge_interpolation_steps" not in launch_text
     assert 'if method == "fwik":' in launch_text
@@ -191,10 +199,27 @@ def test_edge_collision_parameters_are_fwik_only() -> None:
     assert 'declare_parameter("edge_collision_threshold"' not in before_fwik_branch
     assert 'declare_parameter("edge_collision_device"' not in before_fwik_branch
     assert 'declare_parameter("torch_venv_path"' not in before_fwik_branch
+    assert 'declare_parameter("edge_collision_prefill_paths"' not in before_fwik_branch
+    assert 'declare_parameter("edge_collision_chunk_paths"' not in before_fwik_branch
+    assert 'declare_parameter("edge_collision_cache_max_edges"' not in before_fwik_branch
+    assert 'declare_parameter("col_win_size"' not in before_fwik_branch
 
     launch_node_params = launch_text.split("method = LaunchConfiguration", maxsplit=1)[0]
     assert '"edge_collision": LaunchConfiguration("edge_collision")' not in launch_node_params
     assert '"edge_collision_model_path": LaunchConfiguration("edge_collision_model_path")' not in launch_node_params
+    assert (
+        '"edge_collision_prefill_paths": LaunchConfiguration("edge_collision_prefill_paths")'
+        not in launch_node_params
+    )
+    assert (
+        '"edge_collision_chunk_paths": LaunchConfiguration("edge_collision_chunk_paths")'
+        not in launch_node_params
+    )
+    assert (
+        '"edge_collision_cache_max_edges": LaunchConfiguration("edge_collision_cache_max_edges")'
+        not in launch_node_params
+    )
+    assert '"col_win_size": LaunchConfiguration("col_win_size")' not in launch_node_params
 
 
 def test_pipeline_timer_uses_overlap_not_sum() -> None:
@@ -774,6 +799,7 @@ def test_fwik_edge_screening_reuses_checked_edges() -> None:
         config=FutureWindowIKConfig(),
         ik_solver=object(),
         edge_collision_predictor=predictor,
+        col_win_size=3,
     )
     ranked_paths = [
         RankedCandidatePath(1.0, (0, 0, 0), (np.full(7, 1.0), np.full(7, 3.0), np.full(7, 4.0)), ()),
@@ -792,6 +818,312 @@ def test_fwik_edge_screening_reuses_checked_edges() -> None:
     assert status == 0
     assert rejected == 2
     assert predictor.calls.count((3.0, 4.0)) == 1
+
+
+def test_fwik_edge_screening_batches_unique_edges_progressively() -> None:
+    class Predictor:
+        def __init__(self) -> None:
+            self.batches = []
+
+        def predict_edges(self, edges):
+            batch_edges = [
+                (float(edge[0, 0]), float(edge[1, 0]))
+                for edge in np.asarray(edges, dtype=float)
+            ]
+            self.batches.append(batch_edges)
+            labels = np.asarray([edge == (3.0, 4.0) for edge in batch_edges], dtype=int)
+            probabilities = np.where(labels > 0, 0.9, 0.1)
+            return probabilities, labels
+
+        def predict_edge(self, _q_from, _q_to):
+            raise AssertionError("single-edge prediction should not be used")
+
+    predictor = Predictor()
+    stream = FWIKDecisionStream(
+        config=FutureWindowIKConfig(),
+        ik_solver=object(),
+        edge_collision_predictor=predictor,
+        col_win_size=3,
+    )
+    ranked_paths = [
+        RankedCandidatePath(1.0, (0, 0, 0), (np.full(7, 1.0), np.full(7, 3.0), np.full(7, 4.0)), ()),
+        RankedCandidatePath(2.0, (1, 1, 0), (np.full(7, 2.0), np.full(7, 3.0), np.full(7, 4.0)), ()),
+        RankedCandidatePath(3.0, (2, 2, 0), (np.full(7, 5.0), np.full(7, 6.0), np.full(7, 7.0)), ()),
+    ]
+
+    accepted, status, rejected = stream._edge_collision_screened_paths(  # noqa: SLF001
+        current_q=np.zeros(7),
+        ranked_paths=ranked_paths,
+        sample_id=1,
+        task_point_id=0,
+    )
+
+    assert [path_rank for path_rank, _path in accepted] == [3]
+    assert status == 0
+    assert rejected == 2
+    assert len(predictor.batches) == 2
+    assert predictor.batches[0] == [(0.0, 1.0), (1.0, 3.0), (3.0, 4.0)]
+    assert predictor.batches[1].count((3.0, 4.0)) == 0
+
+
+def test_fwik_edge_collision_window_limits_detection_and_prefill() -> None:
+    class Predictor:
+        def __init__(self) -> None:
+            self.batches = []
+
+        def predict_edges(self, edges):
+            batch_edges = [
+                (float(edge[0, 0]), float(edge[1, 0]))
+                for edge in np.asarray(edges, dtype=float)
+            ]
+            self.batches.append(batch_edges)
+            labels = np.asarray([edge == (2.0, 3.0) for edge in batch_edges], dtype=int)
+            probabilities = np.where(labels > 0, 0.9, 0.1)
+            return probabilities, labels
+
+        def predict_path(self, _path_nodes):
+            raise AssertionError("edges outside col_win_size should not be checked")
+
+    predictor = Predictor()
+    stream = FWIKDecisionStream(
+        config=FutureWindowIKConfig(window_size=3),
+        ik_solver=object(),
+        edge_collision_predictor=predictor,
+    )
+    ranked_paths = [
+        RankedCandidatePath(
+            1.0,
+            (0, 0, 0),
+            (np.full(7, 1.0), np.full(7, 2.0), np.full(7, 3.0)),
+            (),
+        )
+    ]
+
+    accepted, status, rejected = stream._edge_collision_screened_paths(  # noqa: SLF001
+        current_q=np.zeros(7),
+        ranked_paths=ranked_paths,
+        sample_id=1,
+        task_point_id=0,
+    )
+
+    assert [path_rank for path_rank, _path in accepted] == [1]
+    assert status == 0
+    assert rejected == 0
+    assert predictor.batches == [[(0.0, 1.0), (1.0, 2.0)]]
+
+
+def test_fwik_edge_collision_window_rejects_invalid_bounds() -> None:
+    with pytest.raises(ValueError, match="col_win_size must be >= 1"):
+        FWIKDecisionStream(
+            config=FutureWindowIKConfig(window_size=3),
+            ik_solver=object(),
+            col_win_size=0,
+        )
+
+    with pytest.raises(ValueError, match="col_win_size must be <= window_size"):
+        FWIKDecisionStream(
+            config=FutureWindowIKConfig(window_size=3),
+            ik_solver=object(),
+            col_win_size=4,
+        )
+
+
+def test_fwik_edge_screening_stops_after_top_path_passes() -> None:
+    class Predictor:
+        def __init__(self) -> None:
+            self.batches = []
+
+        def predict_edges(self, edges):
+            batch_edges = [
+                (float(edge[0, 0]), float(edge[1, 0]))
+                for edge in np.asarray(edges, dtype=float)
+            ]
+            self.batches.append(batch_edges)
+            return np.full(len(batch_edges), 0.1), np.zeros(len(batch_edges), dtype=int)
+
+    predictor = Predictor()
+    stream = FWIKDecisionStream(
+        config=FutureWindowIKConfig(),
+        ik_solver=object(),
+        edge_collision_predictor=predictor,
+    )
+    ranked_paths = [
+        RankedCandidatePath(1.0, (0, 0), (np.full(7, 1.0), np.full(7, 2.0)), ()),
+        RankedCandidatePath(2.0, (1, 0), (np.full(7, 3.0), np.full(7, 4.0)), ()),
+    ]
+
+    accepted, status, rejected = stream._edge_collision_screened_paths(  # noqa: SLF001
+        current_q=np.zeros(7),
+        ranked_paths=ranked_paths,
+        sample_id=1,
+        task_point_id=0,
+    )
+
+    assert [path_rank for path_rank, _path in accepted] == [1]
+    assert status == 0
+    assert rejected == 0
+    assert predictor.batches == [[(0.0, 1.0), (1.0, 2.0)]]
+
+
+def test_fwik_edge_cache_reuses_predictions_within_sample() -> None:
+    class Predictor:
+        def __init__(self) -> None:
+            self.batches = []
+
+        def predict_edges(self, edges):
+            batch_edges = [
+                (float(edge[0, 0]), float(edge[1, 0]))
+                for edge in np.asarray(edges, dtype=float)
+            ]
+            self.batches.append(batch_edges)
+            return np.full(len(batch_edges), 0.1), np.zeros(len(batch_edges), dtype=int)
+
+    predictor = Predictor()
+    stream = FWIKDecisionStream(
+        config=FutureWindowIKConfig(),
+        ik_solver=object(),
+        edge_collision_predictor=predictor,
+    )
+    stream._rank_runtime_paths = lambda _current_q, _window_points: [  # noqa: SLF001
+        RankedCandidatePath(1.0, (0,), (np.full(7, 1.0),), ())
+    ]
+
+    first = stream.decide(
+        current_q=np.zeros(7),
+        window_points=(),
+        sample_id=1,
+        task_point_id=0,
+    )
+    second = stream.decide(
+        current_q=np.zeros(7),
+        window_points=(),
+        sample_id=1,
+        task_point_id=1,
+    )
+
+    assert first.step_status == "success"
+    assert second.step_status == "success"
+    assert predictor.batches == [[(0.0, 1.0)]]
+
+
+def test_fwik_edge_cache_clears_when_sample_changes() -> None:
+    class Predictor:
+        def __init__(self) -> None:
+            self.batches = []
+
+        def predict_edges(self, edges):
+            batch_edges = [
+                (float(edge[0, 0]), float(edge[1, 0]))
+                for edge in np.asarray(edges, dtype=float)
+            ]
+            self.batches.append(batch_edges)
+            return np.full(len(batch_edges), 0.1), np.zeros(len(batch_edges), dtype=int)
+
+    predictor = Predictor()
+    stream = FWIKDecisionStream(
+        config=FutureWindowIKConfig(),
+        ik_solver=object(),
+        edge_collision_predictor=predictor,
+    )
+    stream._rank_runtime_paths = lambda _current_q, _window_points: [  # noqa: SLF001
+        RankedCandidatePath(1.0, (0,), (np.full(7, 1.0),), ())
+    ]
+
+    stream.decide(current_q=np.zeros(7), window_points=(), sample_id=1, task_point_id=0)
+    stream.decide(current_q=np.zeros(7), window_points=(), sample_id=2, task_point_id=0)
+
+    assert predictor.batches == [[(0.0, 1.0)], [(0.0, 1.0)]]
+
+
+def test_fwik_edge_cache_evicts_old_predictions_when_full() -> None:
+    class Predictor:
+        def __init__(self) -> None:
+            self.batches = []
+
+        def predict_edges(self, edges):
+            batch_edges = [
+                (float(edge[0, 0]), float(edge[1, 0]))
+                for edge in np.asarray(edges, dtype=float)
+            ]
+            self.batches.append(batch_edges)
+            return np.full(len(batch_edges), 0.1), np.zeros(len(batch_edges), dtype=int)
+
+    next_goal = [1.0]
+    predictor = Predictor()
+    stream = FWIKDecisionStream(
+        config=FutureWindowIKConfig(),
+        ik_solver=object(),
+        edge_collision_predictor=predictor,
+        edge_collision_cache_max_edges=1,
+    )
+    stream._rank_runtime_paths = lambda _current_q, _window_points: [  # noqa: SLF001
+        RankedCandidatePath(1.0, (0,), (np.full(7, next_goal[0]),), ())
+    ]
+
+    stream.decide(current_q=np.zeros(7), window_points=(), sample_id=1, task_point_id=0)
+    next_goal[0] = 2.0
+    stream.decide(current_q=np.zeros(7), window_points=(), sample_id=1, task_point_id=1)
+    next_goal[0] = 1.0
+    stream.decide(current_q=np.zeros(7), window_points=(), sample_id=1, task_point_id=2)
+
+    assert predictor.batches == [[(0.0, 1.0)], [(0.0, 2.0)], [(0.0, 1.0)]]
+
+
+def test_fwik_planning_requests_later_edge_batches_only_after_plan_failure() -> None:
+    events = []
+
+    class Predictor:
+        def predict_edges(self, edges):
+            batch_edges = [
+                (float(edge[0, 0]), float(edge[1, 0]))
+                for edge in np.asarray(edges, dtype=float)
+            ]
+            events.append(("edges", batch_edges))
+            return np.full(len(batch_edges), 0.1), np.zeros(len(batch_edges), dtype=int)
+
+    class Plan:
+        def __init__(self, status, trajectory_time_s, note=""):
+            self.status = status
+            self.trajectory_time_s = trajectory_time_s
+            self.planning_elapsed_s = 0.01
+            self.note = note
+
+    class Planner:
+        def plan(self, _start_q, goal_q):
+            goal = float(np.asarray(goal_q, dtype=float)[0])
+            events.append(("plan", goal))
+            if goal == 2.0:
+                return Plan("ok", 0.5)
+            return Plan("failed", float("nan"), "blocked")
+
+    stream = FWIKDecisionStream(
+        config=FutureWindowIKConfig(),
+        ik_solver=object(),
+        edge_collision_predictor=Predictor(),
+        pilz_planner=Planner(),
+    )
+    stream._rank_runtime_paths = lambda _current_q, _window_points: [  # noqa: SLF001
+        RankedCandidatePath(1.0, (0,), (np.full(7, 1.0),), ()),
+        RankedCandidatePath(2.0, (1,), (np.full(7, 2.0),), ()),
+        RankedCandidatePath(3.0, (2,), (np.full(7, 3.0),), ()),
+    ]
+
+    result = stream.decide(
+        current_q=np.zeros(7),
+        window_points=(),
+        sample_id=1,
+        task_point_id=0,
+    )
+
+    assert result.step_status == "success"
+    assert result.chosen_path_rank == 2
+    assert result.num_collision_rejected == 1
+    assert events == [
+        ("edges", [(0.0, 1.0)]),
+        ("plan", 1.0),
+        ("edges", [(0.0, 2.0), (0.0, 3.0)]),
+        ("plan", 2.0),
+    ]
 
 
 def test_fwik_edge_screening_skips_branches_when_current_edge_collides() -> None:

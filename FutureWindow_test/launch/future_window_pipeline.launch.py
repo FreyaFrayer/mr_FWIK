@@ -129,6 +129,14 @@ def _launch_setup(context, *args, **kwargs):
                 "edge_collision_threshold": LaunchConfiguration("edge_collision_threshold"),
                 "edge_collision_device": LaunchConfiguration("edge_collision_device"),
                 "torch_venv_path": LaunchConfiguration("torch_venv_path"),
+                "edge_collision_prefill_paths": LaunchConfiguration(
+                    "edge_collision_prefill_paths"
+                ),
+                "edge_collision_chunk_paths": LaunchConfiguration("edge_collision_chunk_paths"),
+                "edge_collision_cache_max_edges": LaunchConfiguration(
+                    "edge_collision_cache_max_edges"
+                ),
+                "col_win_size": LaunchConfiguration("col_win_size"),
             }
         )
     return [
@@ -181,6 +189,10 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("edge_collision_threshold", default_value="-1.0"),
             DeclareLaunchArgument("edge_collision_device", default_value="cpu"),
             DeclareLaunchArgument("torch_venv_path", default_value=_default_parent_venv_path()),
+            DeclareLaunchArgument("edge_collision_prefill_paths", default_value="1"),
+            DeclareLaunchArgument("edge_collision_chunk_paths", default_value="8"),
+            DeclareLaunchArgument("edge_collision_cache_max_edges", default_value="50000"),
+            DeclareLaunchArgument("col_win_size", default_value="2"),
             DeclareLaunchArgument("num_sample", default_value="50"),
             DeclareLaunchArgument("num_points", default_value="0"),
             DeclareLaunchArgument("sample_start_index", default_value="0"),

@@ -253,7 +253,7 @@ def _write_summary_csv(path: Path, rows: Sequence[SampleSummary]) -> None:
 
 def _make_fwik_config(node) -> tuple[FutureWindowIKConfig, int]:
     candidate_count = int(node.declare_parameter("candidate_count", 0).value)
-    num_ik_solutions = int(node.declare_parameter("num_ik_solutions", 50).value)
+    num_ik_solutions = int(node.declare_parameter("num_ik_solutions", 40).value)
     if candidate_count > 0:
         num_ik_solutions = int(candidate_count)
 
@@ -527,6 +527,16 @@ def main() -> None:
             )
             edge_collision_device = str(node.declare_parameter("edge_collision_device", "cpu").value)
             torch_venv_path = str(node.declare_parameter("torch_venv_path", "").value)
+            edge_collision_prefill_paths = int(
+                node.declare_parameter("edge_collision_prefill_paths", 1).value
+            )
+            edge_collision_chunk_paths = int(
+                node.declare_parameter("edge_collision_chunk_paths", 8).value
+            )
+            edge_collision_cache_max_edges = int(
+                node.declare_parameter("edge_collision_cache_max_edges", 50000).value
+            )
+            col_win_size = int(node.declare_parameter("col_win_size", 2).value)
             edge_collision_predictor = (
                 EdgeCollisionPredictor(
                     edge_collision_model_path,
@@ -542,7 +552,11 @@ def main() -> None:
                     "FWIK edge collision model enabled: "
                     f"model={edge_collision_predictor.model_path} "
                     f"threshold={edge_collision_predictor.threshold:.6g} "
-                    f"device={edge_collision_predictor.device}"
+                    f"device={edge_collision_predictor.device} "
+                    f"prefill_paths={max(1, int(edge_collision_prefill_paths))} "
+                    f"chunk_paths={max(1, int(edge_collision_chunk_paths))} "
+                    f"cache_max_edges={int(edge_collision_cache_max_edges)} "
+                    f"col_win_size={int(col_win_size)}"
                 )
             decision_stream = FWIKDecisionStream(
                 config=config,
@@ -552,6 +566,10 @@ def main() -> None:
                 robot_model=ctx.robot_model,
                 planning_scene=getattr(ctx.moveit_py, "planning_scene_monitor", None),
                 logger=node.get_logger(),
+                edge_collision_prefill_paths=edge_collision_prefill_paths,
+                edge_collision_chunk_paths=edge_collision_chunk_paths,
+                edge_collision_cache_max_edges=edge_collision_cache_max_edges,
+                col_win_size=col_win_size,
             )
         elif method == "mcc":
             ik_solver = FutureWindowIK(ctx, config)

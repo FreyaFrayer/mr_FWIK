@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Sequence
@@ -36,6 +37,20 @@ class RankedCandidatePath:
 class _SuffixPath:
     cost_sec: float
     layer_indices: tuple[int, ...]
+
+
+@dataclass
+class _EdgeCollisionScreeningState:
+    current: np.ndarray
+    ranked_paths: Sequence[RankedCandidatePath]
+    edge_cache: OrderedDict[tuple[float, ...], PathCollisionPrediction] = field(
+        default_factory=OrderedDict
+    )
+    blocked_first_indices: set[int] = field(default_factory=set)
+    next_path_offset: int = 0
+    num_collision_rejected: int = 0
+    first_path_has_collision: bool = False
+    accepted_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -246,6 +261,10 @@ class FWIKDecisionStream:
         robot_model: Any | None = None,
         planning_scene: Any | None = None,
         logger: Any | None = None,
+        edge_collision_prefill_paths: int = 1,
+        edge_collision_chunk_paths: int = 8,
+        edge_collision_cache_max_edges: int = 50000,
+        col_win_size: int = 2,
     ) -> None:
         self.config = config
         self.ik_solver = ik_solver
@@ -254,6 +273,15 @@ class FWIKDecisionStream:
         self.robot_model = robot_model
         self.planning_scene = planning_scene
         self.logger = logger
+        self.edge_collision_prefill_paths = max(1, int(edge_collision_prefill_paths))
+        self.edge_collision_chunk_paths = max(1, int(edge_collision_chunk_paths))
+        self.edge_collision_cache_max_edges = int(edge_collision_cache_max_edges)
+        self.col_win_size = self._validate_col_win_size(col_win_size)
+        self._edge_collision_cache_sample_id: int | None = None
+        self._edge_collision_cache: OrderedDict[
+            tuple[float, ...],
+            PathCollisionPrediction,
+        ] = OrderedDict()
 
     def decide(
         self,
@@ -268,6 +296,15 @@ class FWIKDecisionStream:
             ranked_paths = self._rank_runtime_paths(current_q, window_points)
             if not ranked_paths:
                 raise IKGenerationError("no ranked paths were produced")
+
+            if self.edge_collision_predictor is not None and self.pilz_planner is not None:
+                return self._choose_edge_screened_executable_path(
+                    current_q=current_q,
+                    ranked_paths=ranked_paths,
+                    sample_id=sample_id,
+                    task_point_id=task_point_id,
+                    start_time=start_time,
+                )
 
             candidate_paths, edge_collision_status, num_collision_rejected = (
                 self._edge_collision_screened_paths(
@@ -305,6 +342,57 @@ class FWIKDecisionStream:
                 failure_reason=str(exc),
             )
 
+    def _make_edge_collision_screening_state(
+        self,
+        *,
+        current_q: Sequence[float],
+        ranked_paths: Sequence[RankedCandidatePath],
+        sample_id: int,
+    ) -> _EdgeCollisionScreeningState:
+        return _EdgeCollisionScreeningState(
+            current=np.asarray(current_q, dtype=float),
+            ranked_paths=ranked_paths,
+            edge_cache=self._edge_collision_cache_for_sample(sample_id),
+        )
+
+    def _edge_collision_cache_for_sample(
+        self,
+        sample_id: int,
+    ) -> OrderedDict[tuple[float, ...], PathCollisionPrediction]:
+        if self.edge_collision_cache_max_edges <= 0:
+            return OrderedDict()
+
+        normalized_sample_id = int(sample_id)
+        if self._edge_collision_cache_sample_id != normalized_sample_id:
+            self._edge_collision_cache.clear()
+            self._edge_collision_cache_sample_id = normalized_sample_id
+        return self._edge_collision_cache
+
+    def _store_edge_collision_cache_prediction(
+        self,
+        edge_cache: OrderedDict[tuple[float, ...], PathCollisionPrediction],
+        key: tuple[float, ...],
+        prediction: PathCollisionPrediction,
+        *,
+        minimum_capacity: int = 0,
+    ) -> None:
+        edge_cache[key] = prediction
+        edge_cache.move_to_end(key)
+        self._trim_edge_collision_cache(edge_cache, minimum_capacity=minimum_capacity)
+
+    def _trim_edge_collision_cache(
+        self,
+        edge_cache: OrderedDict[tuple[float, ...], PathCollisionPrediction],
+        *,
+        minimum_capacity: int = 0,
+    ) -> None:
+        if self.edge_collision_cache_max_edges <= 0:
+            return
+
+        target_capacity = max(int(self.edge_collision_cache_max_edges), int(minimum_capacity))
+        while len(edge_cache) > target_capacity:
+            edge_cache.popitem(last=False)
+
     def _edge_collision_screened_paths(
         self,
         *,
@@ -320,36 +408,13 @@ class FWIKDecisionStream:
                 0,
             )
 
-        current = np.asarray(current_q, dtype=float)
-        edge_cache: dict[tuple[float, ...], PathCollisionPrediction] = {}
-        blocked_first_indices: set[int] = set()
-        num_collision_rejected = 0
-        first_path_has_collision = False
-        accepted_paths: list[tuple[int, RankedCandidatePath]] = []
-        for path_rank, path in enumerate(ranked_paths, start=1):
-            first_index = int(path.layer_indices[0]) if path.layer_indices else -1
-            if first_index in blocked_first_indices:
-                num_collision_rejected += 1
-                if path_rank == 1:
-                    first_path_has_collision = True
-                continue
-
-            has_collision, first_edge_collision = self._path_has_edge_collision(
-                current=current,
-                path=path,
-                edge_cache=edge_cache,
-            )
-            if path_rank == 1:
-                first_path_has_collision = bool(has_collision)
-            if has_collision:
-                if first_edge_collision and first_index >= 0:
-                    blocked_first_indices.add(first_index)
-                num_collision_rejected += 1
-                continue
-            accepted_paths.append((int(path_rank), path))
-
-        if accepted_paths:
-            return accepted_paths, 0, int(num_collision_rejected)
+        state = self._make_edge_collision_screening_state(
+            current_q=current_q,
+            ranked_paths=ranked_paths,
+            sample_id=sample_id,
+        )
+        for path_rank, path in self._iter_edge_collision_screened_paths(state):
+            return [(int(path_rank), path)], 0, int(state.num_collision_rejected)
 
         self._warn(
             "all ranked window paths were predicted colliding; "
@@ -357,23 +422,98 @@ class FWIKDecisionStream:
         )
         return (
             [(int(path_rank), path) for path_rank, path in enumerate(ranked_paths, start=1)],
-            1 if first_path_has_collision else 0,
-            int(num_collision_rejected),
+            1 if state.first_path_has_collision else 0,
+            int(state.num_collision_rejected),
         )
+
+    def _iter_edge_collision_screened_paths(
+        self,
+        state: _EdgeCollisionScreeningState,
+    ):
+        while state.next_path_offset < len(state.ranked_paths):
+            batch_size = (
+                self.edge_collision_prefill_paths
+                if state.next_path_offset == 0
+                else self.edge_collision_chunk_paths
+            )
+            accepted_paths = self._screen_next_edge_collision_batch(
+                state=state,
+                batch_size=batch_size,
+            )
+            for path_rank, path in accepted_paths:
+                yield int(path_rank), path
+
+    def _screen_next_edge_collision_batch(
+        self,
+        *,
+        state: _EdgeCollisionScreeningState,
+        batch_size: int,
+    ) -> list[tuple[int, RankedCandidatePath]]:
+        start = int(state.next_path_offset)
+        end = min(len(state.ranked_paths), start + max(1, int(batch_size)))
+        indexed_paths: list[tuple[int, RankedCandidatePath]] = []
+        while state.next_path_offset < end:
+            path_offset = int(state.next_path_offset)
+            state.next_path_offset += 1
+            path_rank = path_offset + 1
+            path = state.ranked_paths[path_offset]
+            first_index = int(path.layer_indices[0]) if path.layer_indices else -1
+            if first_index in state.blocked_first_indices:
+                state.num_collision_rejected += 1
+                if path_rank == 1:
+                    state.first_path_has_collision = True
+                continue
+            indexed_paths.append((int(path_rank), path))
+
+        if indexed_paths:
+            self._prefill_edge_collision_cache(
+                current=state.current,
+                ranked_paths=[path for _path_rank, path in indexed_paths],
+                edge_cache=state.edge_cache,
+            )
+
+        accepted_paths: list[tuple[int, RankedCandidatePath]] = []
+        for path_rank, path in indexed_paths:
+            first_index = int(path.layer_indices[0]) if path.layer_indices else -1
+            if first_index in state.blocked_first_indices:
+                state.num_collision_rejected += 1
+                if path_rank == 1:
+                    state.first_path_has_collision = True
+                continue
+
+            has_collision, first_edge_collision = self._path_has_edge_collision(
+                current=state.current,
+                path=path,
+                edge_cache=state.edge_cache,
+            )
+            if path_rank == 1:
+                state.first_path_has_collision = bool(has_collision)
+            if has_collision:
+                if first_edge_collision and first_index >= 0:
+                    state.blocked_first_indices.add(first_index)
+                state.num_collision_rejected += 1
+                continue
+
+            state.accepted_count += 1
+            accepted_paths.append((int(path_rank), path))
+        self._trim_edge_collision_cache(state.edge_cache)
+        return accepted_paths
 
     def _path_has_edge_collision(
         self,
         *,
         current: np.ndarray,
         path: RankedCandidatePath,
-        edge_cache: dict[tuple[float, ...], PathCollisionPrediction],
+        edge_cache: OrderedDict[tuple[float, ...], PathCollisionPrediction],
     ) -> tuple[bool, bool]:
-        path_nodes = [np.asarray(current, dtype=float), *path.q_path]
-        for edge_index in range(len(path_nodes) - 1):
+        for edge_index, q_from, q_to in self._iter_edge_collision_window_edges(
+            current=current,
+            path=path,
+        ):
             prediction = self._predict_edge_collision(
                 edge_cache=edge_cache,
-                q_from=path_nodes[edge_index],
-                q_to=path_nodes[edge_index + 1],
+                q_from=q_from,
+                q_to=q_to,
             )
             if prediction.has_collision:
                 return True, edge_index == 0
@@ -382,13 +522,14 @@ class FWIKDecisionStream:
     def _predict_edge_collision(
         self,
         *,
-        edge_cache: dict[tuple[float, ...], PathCollisionPrediction],
+        edge_cache: OrderedDict[tuple[float, ...], PathCollisionPrediction],
         q_from: Sequence[float],
         q_to: Sequence[float],
     ) -> PathCollisionPrediction:
         key = self._edge_collision_cache_key(q_from, q_to)
         cached = edge_cache.get(key)
         if cached is not None:
+            edge_cache.move_to_end(key)
             return cached
 
         predictor = self.edge_collision_predictor
@@ -412,8 +553,88 @@ class FWIKDecisionStream:
             else:
                 prediction = predictor.predict_path([q_from, q_to])
 
-        edge_cache[key] = prediction
+        self._store_edge_collision_cache_prediction(edge_cache, key, prediction)
         return prediction
+
+    def _prefill_edge_collision_cache(
+        self,
+        *,
+        current: np.ndarray,
+        ranked_paths: Sequence[RankedCandidatePath],
+        edge_cache: OrderedDict[tuple[float, ...], PathCollisionPrediction],
+    ) -> None:
+        predictor = self.edge_collision_predictor
+        predict_edges = getattr(predictor, "predict_edges", None)
+        if not callable(predict_edges):
+            return
+
+        keys: list[tuple[float, ...]] = []
+        edge_arrays: list[np.ndarray] = []
+        seen = set(edge_cache)
+        for path in ranked_paths:
+            for _edge_index, q_from, q_to in self._iter_edge_collision_window_edges(
+                current=current,
+                path=path,
+            ):
+                key = self._edge_collision_cache_key(q_from, q_to)
+                if key in seen:
+                    continue
+                seen.add(key)
+                keys.append(key)
+                edge_arrays.append(
+                    np.stack(
+                        (
+                            np.asarray(q_from, dtype=np.float32),
+                            np.asarray(q_to, dtype=np.float32),
+                        ),
+                        axis=0,
+                    )
+                )
+
+        if not edge_arrays:
+            return
+
+        probabilities, labels = predict_edges(np.stack(edge_arrays, axis=0))
+        if len(probabilities) != len(keys) or len(labels) != len(keys):
+            raise ValueError(
+                "edge collision batch predictor returned mismatched output lengths: "
+                f"edges={len(keys)} probabilities={len(probabilities)} labels={len(labels)}"
+            )
+        for key, probability, label in zip(keys, probabilities, labels):
+            pred_label = int(label)
+            self._store_edge_collision_cache_prediction(
+                edge_cache,
+                key,
+                PathCollisionPrediction(
+                    has_collision=bool(pred_label),
+                    max_probability=float(probability),
+                    pred_label=pred_label,
+                    pred_meaning="collision" if pred_label else "free",
+                ),
+                minimum_capacity=len(keys),
+            )
+
+    def _iter_edge_collision_window_edges(
+        self,
+        *,
+        current: np.ndarray,
+        path: RankedCandidatePath,
+    ):
+        path_nodes = [np.asarray(current, dtype=float), *path.q_path]
+        edge_count = min(len(path_nodes) - 1, int(self.col_win_size))
+        for edge_index in range(max(0, edge_count)):
+            yield int(edge_index), path_nodes[edge_index], path_nodes[edge_index + 1]
+
+    def _validate_col_win_size(self, col_win_size: int) -> int:
+        value = int(col_win_size)
+        window_size = int(self.config.window_size)
+        if value < 1:
+            raise ValueError(f"col_win_size must be >= 1, got {value}")
+        if value > window_size:
+            raise ValueError(
+                f"col_win_size must be <= window_size ({window_size}), got {value}"
+            )
+        return value
 
     @staticmethod
     def _edge_collision_cache_key(
@@ -428,6 +649,94 @@ class FWIKDecisionStream:
             axis=0,
         )
         return tuple(float(value) for value in np.round(edge.reshape(-1), decimals=12))
+
+    def _choose_edge_screened_executable_path(
+        self,
+        *,
+        current_q: Sequence[float],
+        ranked_paths: Sequence[RankedCandidatePath],
+        sample_id: int,
+        task_point_id: int,
+        start_time: float,
+    ) -> DecisionResult:
+        state = self._make_edge_collision_screening_state(
+            current_q=current_q,
+            ranked_paths=ranked_paths,
+            sample_id=sample_id,
+        )
+        current = np.asarray(current_q, dtype=float)
+        planning_rejected = 0
+        last_plan = None
+        last_note = ""
+        attempted = 0
+        seen_goals: list[np.ndarray] = []
+        tolerance = max(1e-9, abs(float(self.config.current_state_reuse_tolerance_rad)))
+
+        for path_rank, path in self._iter_edge_collision_screened_paths(state):
+            if not path.q_path:
+                continue
+            goal_q = np.asarray(path.q_path[0], dtype=float)
+            if any(
+                np.allclose(goal_q, previous, atol=tolerance, rtol=0.0)
+                for previous in seen_goals
+            ):
+                continue
+            seen_goals.append(goal_q)
+
+            plan = self.pilz_planner.plan(current, goal_q)
+            last_plan = plan
+            attempted += 1
+            trajectory_duration_sec = self._valid_plan_duration_sec(plan)
+            if trajectory_duration_sec is not None:
+                return DecisionResult(
+                    chosen_q=goal_q,
+                    chosen_path_rank=int(path_rank),
+                    decision_time_sec=float(perf_counter() - start_time),
+                    edge_collision_status=0,
+                    num_collision_rejected=int(
+                        state.num_collision_rejected + planning_rejected
+                    ),
+                    step_status="success",
+                    planning_result=plan,
+                    trajectory_duration_sec=float(trajectory_duration_sec),
+                )
+
+            planning_rejected += 1
+            last_note = self._plan_failure_note(plan)
+
+        if state.accepted_count <= 0:
+            self._warn(
+                "all ranked window paths were predicted colliding; "
+                f"using top-ranked path at sample_id={sample_id} task_point_id={task_point_id}"
+            )
+            return self._choose_executable_path(
+                current_q=current_q,
+                candidate_paths=[
+                    (int(path_rank), path)
+                    for path_rank, path in enumerate(ranked_paths, start=1)
+                ],
+                start_time=start_time,
+                edge_collision_status=1 if state.first_path_has_collision else 0,
+                num_collision_rejected=int(state.num_collision_rejected),
+            )
+
+        if attempted <= 0:
+            raise IKGenerationError("no distinct first IK candidates remained after screening")
+
+        reason = "Pilz PTP planning failed for all FWIK candidate IKs"
+        if last_note:
+            reason = f"{reason}: {last_note}"
+        return DecisionResult(
+            chosen_q=None,
+            chosen_path_rank=-1,
+            decision_time_sec=float(perf_counter() - start_time),
+            edge_collision_status=1,
+            num_collision_rejected=int(state.num_collision_rejected + planning_rejected),
+            step_status="failed_planning",
+            planning_result=last_plan,
+            trajectory_duration_sec=-1.0,
+            failure_reason=reason,
+        )
 
     def _choose_executable_path(
         self,

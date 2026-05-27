@@ -36,6 +36,15 @@ FWIK edge-collision model filtering is enabled by default through
 `edge_collision:=true` and loads `model_92.pt` from this package.  Disable it with
 `edge_collision:=false`; in that case the decision stream uses the top-ranked
 FutureWindowIK path directly and performs no separate edge-collision filter.
+By default, collision screening is limited to the first `col_win_size:=2`
+adjacent joint-space edges inside the FWIK window; `col_win_size` must be in
+`[1, window_size]`.
+When enabled, edge checks are progressive: `edge_collision_prefill_paths:=1`
+checks only the top-ranked path first, and `edge_collision_chunk_paths:=8`
+controls how many additional ranked paths are batched if more candidates are
+needed.  Edge predictions are cached within each sample; tune the bounded cache
+with `edge_collision_cache_max_edges:=50000`, or disable cross-segment caching
+with `edge_collision_cache_max_edges:=0`.
 
 The TRAC-IK parameters used by the launch file are vendored in this package at
 `config/trac_ik_kinematics.yaml`, so the pipeline does not rely on a sibling
