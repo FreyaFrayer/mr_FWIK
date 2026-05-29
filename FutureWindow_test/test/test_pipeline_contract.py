@@ -1,4 +1,5 @@
 from dataclasses import fields
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -26,6 +27,13 @@ from future_window_pipeline.streams import (
     TaskSample,
 )
 from future_window_pipeline.edge_collision_predictor import PathCollisionPrediction
+from future_window_pipeline.visual_trace import VisualTraceRecorder
+from future_window_pipeline.visual_trace_rviz_player import (
+    _build_animation_frames,
+    _make_task_point_markers,
+    _task_point_status,
+)
+import future_window_ik.robot_context as robot_context
 from future_window_ik.cost_pool import WindowCostPool
 from future_window_ik.dataset import TaskPointDataset
 from future_window_ik.future_window_ik import FutureWindowIK
@@ -34,6 +42,13 @@ from future_window_ik.types import CandidateLayer, FutureWindowIKConfig, IKSolut
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _patch_panda_urdf(monkeypatch, tmp_path, joint_xml: str) -> Path:
+    urdf_path = tmp_path / "panda.urdf"
+    urdf_path.write_text(f"<robot name='panda'>{joint_xml}</robot>", encoding="utf-8")
+    monkeypatch.setattr(robot_context, "_resolve_panda_urdf_path", lambda: urdf_path)
+    return urdf_path
 
 
 def test_step_columns_match_streaming_contract() -> None:
@@ -56,6 +71,7 @@ def test_summary_columns_include_failure_identification() -> None:
     assert "method" in SUMMARY_COLUMNS
     assert "mcc_mode" in SUMMARY_COLUMNS
     assert "sample_status" in SUMMARY_COLUMNS
+    assert "num_failed_steps" in SUMMARY_COLUMNS
     assert "failed_task_point_id" in SUMMARY_COLUMNS
     assert "failure_reason" in SUMMARY_COLUMNS
     assert "total_pipeline_time_sec" in SUMMARY_COLUMNS
@@ -107,6 +123,241 @@ def test_launch_uses_numpy_task_point_dataset_by_default() -> None:
 
     assert 'default_value=_default_data_path("task_point_dataset.npz")' in launch_text
     assert "task_point_dataset_200.h5" not in launch_text
+
+
+def test_launch_uses_relaxedik_panda_setting_by_default() -> None:
+    launch_text = (REPO_ROOT / "launch" / "future_window_pipeline.launch.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'default_value="example_settings/panda.yaml"' in launch_text
+    assert 'default_value="example_settings/panda_jazzy.yaml"' not in launch_text
+
+
+def test_launch_exposes_soft_limit_enabled_by_default() -> None:
+    launch_text = (REPO_ROOT / "launch" / "future_window_pipeline.launch.py").read_text(
+        encoding="utf-8"
+    )
+    node_text = (REPO_ROOT / "future_window_pipeline" / "pipeline_node.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'DeclareLaunchArgument("soft_limit", default_value="true")' in launch_text
+    assert '"soft_limit": LaunchConfiguration("soft_limit")' in launch_text
+    assert 'declare_parameter("soft_limit", True)' in node_text
+    assert "soft_limit=soft_limit" in node_text
+
+
+def test_visual_trace_launch_parameters_and_entrypoint() -> None:
+    launch_text = (REPO_ROOT / "launch" / "future_window_pipeline.launch.py").read_text(
+        encoding="utf-8"
+    )
+    rviz_launch_text = (REPO_ROOT / "launch" / "visual_trace_rviz.launch.py").read_text(
+        encoding="utf-8"
+    )
+    rviz_config_text = (REPO_ROOT / "config" / "visual_trace.rviz").read_text(
+        encoding="utf-8"
+    )
+    node_text = (REPO_ROOT / "future_window_pipeline" / "pipeline_node.py").read_text(
+        encoding="utf-8"
+    )
+    setup_text = (REPO_ROOT / "setup.py").read_text(encoding="utf-8")
+    package_text = (REPO_ROOT / "package.xml").read_text(encoding="utf-8")
+
+    assert 'DeclareLaunchArgument("visual_trace", default_value="true")' in launch_text
+    assert 'DeclareLaunchArgument("visual_trace_path", default_value="")' in launch_text
+    assert (
+        'DeclareLaunchArgument("visual_trace_interpolation_steps", default_value="50")'
+        in launch_text
+    )
+    assert '"visual_trace": LaunchConfiguration("visual_trace")' in launch_text
+    assert 'declare_parameter("visual_trace", True)' in node_text
+    assert 'declare_parameter("visual_trace_path", "")' in node_text
+    assert 'declare_parameter("visual_trace_interpolation_steps", 50)' in node_text
+    assert (
+        "visual_trace_rviz_player = future_window_pipeline.visual_trace_rviz_player:main"
+        in setup_text
+    )
+    assert 'DeclareLaunchArgument("trace")' in rviz_launch_text
+    assert 'DeclareLaunchArgument("rate", default_value="20.0")' in rviz_launch_text
+    assert 'DeclareLaunchArgument("loop", default_value="false")' in rviz_launch_text
+    assert 'DeclareLaunchArgument("frame_id", default_value="panda_link0")' in rviz_launch_text
+    assert '"--frame-id", frame_id' in rviz_launch_text
+    assert 'package="robot_state_publisher"' in rviz_launch_text
+    assert 'package="tf2_ros"' not in rviz_launch_text
+    assert '"world", "panda_link0"' not in rviz_launch_text
+    assert 'package="rviz2"' in rviz_launch_text
+    assert 'executable="visual_trace_rviz_player"' in rviz_launch_text
+    assert 'glob("config/*.yaml") + glob("config/*.rviz")' in setup_text
+    assert "<exec_depend>robot_state_publisher</exec_depend>" in package_text
+    assert "<exec_depend>rviz2</exec_depend>" in package_text
+    assert "<exec_depend>tf2_ros</exec_depend>" not in package_text
+    assert "Fixed Frame: panda_link0" in rviz_config_text
+    assert "Class: rviz_default_plugins/RobotModel" in rviz_config_text
+    assert "Value: /visual_trace/task_points" in rviz_config_text
+
+
+def test_relaxedik_resolves_sibling_core_path(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("RELAXED_IK_CORE_PATH", raising=False)
+    monkeypatch.chdir(tmp_path)
+    core = tmp_path / "relaxed_ik_ros2" / "relaxed_ik_core"
+    wrapper = core / "wrappers" / "python_wrapper.py"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_text("class RelaxedIKRust: pass\n", encoding="utf-8")
+
+    stream = object.__new__(RelaxedIKDecisionStream)
+
+    assert RelaxedIKDecisionStream._resolve_core_path(stream, "") == core.resolve()
+    assert RelaxedIKDecisionStream._resolve_core_path(stream, core) == core.resolve()
+
+
+def test_robot_context_reads_required_soft_position_bounds(monkeypatch, tmp_path) -> None:
+    _patch_panda_urdf(
+        monkeypatch,
+        tmp_path,
+        """
+        <joint name="j1" type="revolute">
+          <limit lower="-2.0" upper="2.0"/>
+          <safety_controller soft_lower_limit="-1.5" soft_upper_limit="1.25"/>
+        </joint>
+        <joint name="j2" type="revolute">
+          <limit lower="-3.0" upper="3.0"/>
+          <safety_controller soft_lower_limit="-2.25" soft_upper_limit="2.5"/>
+        </joint>
+        <joint name="finger" type="prismatic">
+          <limit lower="0.0" upper="0.04"/>
+        </joint>
+        """,
+    )
+
+    bounds = robot_context._load_panda_position_bounds(["j1", "j2"])  # noqa: SLF001
+
+    assert bounds == {"j1": (-1.5, 1.25), "j2": (-2.25, 2.5)}
+
+
+def test_robot_context_reads_hard_position_bounds_when_soft_limit_disabled(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    _patch_panda_urdf(
+        monkeypatch,
+        tmp_path,
+        """
+        <joint name="j1" type="revolute">
+          <limit lower="-2.0" upper="2.0"/>
+          <safety_controller soft_lower_limit="-1.5" soft_upper_limit="1.25"/>
+        </joint>
+        <joint name="j2" type="revolute">
+          <limit lower="-3.0" upper="3.0"/>
+        </joint>
+        """,
+    )
+
+    bounds = robot_context._load_panda_position_bounds(  # noqa: SLF001
+        ["j1", "j2"],
+        use_soft_limits=False,
+    )
+
+    assert bounds == {"j1": (-2.0, 2.0), "j2": (-3.0, 3.0)}
+
+
+def test_robot_context_requires_soft_position_bounds(monkeypatch, tmp_path) -> None:
+    _patch_panda_urdf(
+        monkeypatch,
+        tmp_path,
+        """
+        <joint name="j1" type="revolute">
+          <limit lower="-2.0" upper="2.0"/>
+        </joint>
+        """,
+    )
+
+    with pytest.raises(RuntimeError, match="Missing soft joint limits"):
+        robot_context._load_panda_position_bounds(["j1"])  # noqa: SLF001
+
+
+def test_robot_context_does_not_require_soft_position_bounds_in_hard_mode(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    _patch_panda_urdf(
+        monkeypatch,
+        tmp_path,
+        """
+        <joint name="j1" type="revolute">
+          <limit lower="-2.0" upper="2.0"/>
+        </joint>
+        """,
+    )
+
+    bounds = robot_context._load_panda_position_bounds(  # noqa: SLF001
+        ["j1"],
+        use_soft_limits=False,
+    )
+
+    assert bounds == {"j1": (-2.0, 2.0)}
+
+
+def test_robot_context_requires_complete_soft_position_bounds(monkeypatch, tmp_path) -> None:
+    _patch_panda_urdf(
+        monkeypatch,
+        tmp_path,
+        """
+        <joint name="j1" type="revolute">
+          <limit lower="-2.0" upper="2.0"/>
+          <safety_controller soft_lower_limit="-1.0"/>
+        </joint>
+        """,
+    )
+
+    with pytest.raises(RuntimeError, match="Invalid soft joint limits"):
+        robot_context._load_panda_position_bounds(["j1"])  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("safety_attrs", "match"),
+    [
+        ('soft_lower_limit="1.0" soft_upper_limit="0.0"', "Invalid soft joint limits"),
+        ('soft_lower_limit="-3.0" soft_upper_limit="1.0"', "outside hard position limits"),
+    ],
+)
+def test_robot_context_rejects_invalid_soft_position_bounds(
+    monkeypatch,
+    tmp_path,
+    safety_attrs,
+    match,
+) -> None:
+    _patch_panda_urdf(
+        monkeypatch,
+        tmp_path,
+        f"""
+        <joint name="j1" type="revolute">
+          <limit lower="-2.0" upper="2.0"/>
+          <safety_controller {safety_attrs}/>
+        </joint>
+        """,
+    )
+
+    with pytest.raises(RuntimeError, match=match):
+        robot_context._load_panda_position_bounds(["j1"])  # noqa: SLF001
+
+
+def test_robot_context_rejects_invalid_hard_position_bounds(monkeypatch, tmp_path) -> None:
+    _patch_panda_urdf(
+        monkeypatch,
+        tmp_path,
+        """
+        <joint name="j1" type="revolute">
+          <limit lower="2.0" upper="-2.0"/>
+        </joint>
+        """,
+    )
+
+    with pytest.raises(RuntimeError, match="Invalid hard joint limits"):
+        robot_context._load_panda_position_bounds(  # noqa: SLF001
+            ["j1"],
+            use_soft_limits=False,
+        )
 
 
 def test_launch_uses_50_mcc_candidates_by_default() -> None:
@@ -244,6 +495,7 @@ def test_pipeline_summary_includes_recorded_failed_step_overlap() -> None:
     )
 
     assert summary.num_success_steps == 1
+    assert summary.num_failed_steps == 1
     assert summary.total_decision_time_sec == 0.75
     assert summary.total_execution_time_sec == 0.75
     assert summary.total_pipeline_time_sec == 1.25
@@ -316,11 +568,18 @@ def test_run_pipeline_records_mcc_failed_steps_and_continues_sample() -> None:
             return ExecutionResult(0.2, "success", 0.01, np.asarray(goal_q), "")
 
     class Logger:
+        def __init__(self) -> None:
+            self.warnings = []
+
         def info(self, _message):
             pass
 
+        def warning(self, message):
+            self.warnings.append(str(message))
+
     decision_stream = FakeDecisionStream()
     execution_stream = FakeExecutionStream()
+    logger = Logger()
 
     step_rows, summary_rows = _run_pipeline(
         task_stream=FakeTaskStream(),
@@ -329,7 +588,7 @@ def test_run_pipeline_records_mcc_failed_steps_and_continues_sample() -> None:
         method="mcc",
         mcc_mode="simple",
         window_size=1,
-        logger=Logger(),
+        logger=logger,
     )
 
     assert [row.step_status for row in step_rows] == [
@@ -346,16 +605,18 @@ def test_run_pipeline_records_mcc_failed_steps_and_continues_sample() -> None:
     assert np.allclose(decision_stream.current_q_by_step[0], np.zeros(7))
     assert np.allclose(decision_stream.current_q_by_step[1], np.zeros(7))
     assert np.allclose(decision_stream.current_q_by_step[2], np.ones(7))
-    assert np.allclose(decision_stream.current_q_by_step[3], np.ones(7))
+    assert np.allclose(decision_stream.current_q_by_step[3], np.full(7, 2.0))
 
     summary = summary_rows[0]
     assert summary.sample_status == "failed"
     assert summary.failed_task_point_id == 0
     assert summary.failure_reason == "no ik"
     assert summary.num_success_steps == 2
+    assert summary.num_failed_steps == 2
     assert np.isclose(summary.total_decision_time_sec, 1.1)
     assert np.isclose(summary.total_execution_time_sec, 0.4)
     assert np.isclose(summary.total_pipeline_time_sec, 1.2)
+    assert logger.warnings == []
 
 
 def test_run_pipeline_records_relaxedik_planning_failure_contract() -> None:
@@ -365,7 +626,11 @@ def test_run_pipeline_records_relaxedik_planning_failure_contract() -> None:
             sample_index=0,
             initial_q=np.zeros(7),
             task_points=tuple(
-                TaskPoint(point_id=index, pose_xyzw=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+                TaskPoint(
+                    point_id=42 + index,
+                    pose_xyzw=[0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 1.0],
+                    name=f"target-{index}",
+                )
                 for index in range(2)
             ),
         )
@@ -377,8 +642,12 @@ def test_run_pipeline_records_relaxedik_planning_failure_contract() -> None:
             return sample.task_points[int(step_id)]
 
     class FakeDecisionStream:
+        def __init__(self) -> None:
+            self.current_q_by_step = {}
+
         def decide(self, *, current_q, task_point, sample_id, task_point_id):
-            del current_q, task_point, sample_id
+            del task_point, sample_id
+            self.current_q_by_step[int(task_point_id)] = np.asarray(current_q, dtype=float).copy()
             return DecisionResult(
                 chosen_q=np.full(7, float(task_point_id + 1)),
                 chosen_path_rank=0,
@@ -390,24 +659,41 @@ def test_run_pipeline_records_relaxedik_planning_failure_contract() -> None:
 
     class FakeExecutionStream:
         def execute(self, *, start_q, goal_q, planning_result):
-            del start_q, goal_q, planning_result
-            return ExecutionResult(-1.0, "failed_planning", 0.01, np.zeros(7), "plan failed")
+            del planning_result
+            if np.allclose(goal_q, np.ones(7)):
+                return ExecutionResult(
+                    -1.0,
+                    "failed_planning",
+                    0.01,
+                    np.asarray(start_q),
+                    "plan failed",
+                )
+            return ExecutionResult(0.2, "success", 0.01, np.asarray(goal_q), "")
 
     class Logger:
+        def __init__(self) -> None:
+            self.warnings = []
+
         def info(self, _message):
             pass
 
+        def warning(self, message):
+            self.warnings.append(str(message))
+
+    logger = Logger()
+
+    decision_stream = FakeDecisionStream()
     step_rows, summary_rows = _run_pipeline(
         task_stream=FakeTaskStream(),
-        decision_stream=FakeDecisionStream(),
+        decision_stream=decision_stream,
         execution_stream=FakeExecutionStream(),
         method="relaxedik",
         mcc_mode="none",
         window_size=1,
-        logger=Logger(),
+        logger=logger,
     )
 
-    assert len(step_rows) == 1
+    assert len(step_rows) == 2
     assert step_rows[0].chosen_path_rank == 0
     assert step_rows[0].decision_time_sec == 0.125
     assert step_rows[0].execution_time_sec == -1.0
@@ -415,8 +701,564 @@ def test_run_pipeline_records_relaxedik_planning_failure_contract() -> None:
     assert step_rows[0].edge_collision_status == 1
     assert step_rows[0].num_collision_rejected == 0
     assert step_rows[0].step_status == "failed_planning"
+    assert step_rows[1].step_status == "success"
     assert summary_rows[0].method == "relaxedik"
     assert summary_rows[0].mcc_mode == "none"
+    assert summary_rows[0].sample_status == "failed"
+    assert summary_rows[0].num_success_steps == 1
+    assert summary_rows[0].num_failed_steps == 1
+    assert summary_rows[0].failed_task_point_id == 0
+    assert np.allclose(decision_stream.current_q_by_step[0], np.zeros(7))
+    assert np.allclose(decision_stream.current_q_by_step[1], np.ones(7))
+    assert len(logger.warnings) == 1
+    warning = logger.warnings[0]
+    assert "RelaxedIK planning failure debug" in warning
+    assert "sample_id=1" in warning
+    assert "task_point_id=0" in warning
+    assert "task_point.point_id=42" in warning
+    assert "target-0" in warning
+    assert "task_point.pose_xyzw=[0.1, 0.2, 0.3, 0. , 0. , 0. , 1. ]" in warning
+    assert "current_q=[0., 0., 0., 0., 0., 0., 0.]" in warning
+    assert "relaxedik_chosen_q=[1., 1., 1., 1., 1., 1., 1.]" in warning
+    assert "plan failed" in warning
+
+
+def test_run_pipeline_fwik_planning_failure_falls_back_to_chosen_q() -> None:
+    class FakeTaskStream:
+        sample = TaskSample(
+            sample_id=1,
+            sample_index=0,
+            initial_q=np.zeros(7),
+            task_points=tuple(
+                TaskPoint(point_id=index, pose_xyzw=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+                for index in range(3)
+            ),
+        )
+
+        def iter_samples(self):
+            yield self.sample
+
+        def get_window(self, *, sample, step_id, window_size):
+            del window_size
+            return tuple(sample.task_points[int(step_id) : int(step_id) + 1])
+
+    class FakeDecisionStream:
+        def __init__(self) -> None:
+            self.current_q_by_step = {}
+
+        def decide(self, *, current_q, window_points, sample_id, task_point_id):
+            del window_points, sample_id
+            self.current_q_by_step[int(task_point_id)] = np.asarray(current_q, dtype=float).copy()
+            return DecisionResult(
+                chosen_q=np.full(7, float(task_point_id + 1)),
+                chosen_path_rank=0,
+                decision_time_sec=0.1,
+                edge_collision_status=0,
+                num_collision_rejected=0,
+                step_status="success",
+            )
+
+    class FakeExecutionStream:
+        def execute(self, *, start_q, goal_q, planning_result):
+            del planning_result
+            if np.allclose(goal_q, np.ones(7)):
+                return ExecutionResult(
+                    -1.0,
+                    "failed_planning",
+                    0.01,
+                    np.asarray(start_q),
+                    "plan failed",
+                )
+            return ExecutionResult(0.2, "success", 0.01, np.asarray(goal_q), "")
+
+    class Logger:
+        def info(self, _message):
+            pass
+
+        def warning(self, _message):
+            pass
+
+    decision_stream = FakeDecisionStream()
+    step_rows, summary_rows = _run_pipeline(
+        task_stream=FakeTaskStream(),
+        decision_stream=decision_stream,
+        execution_stream=FakeExecutionStream(),
+        method="fwik",
+        mcc_mode="none",
+        window_size=1,
+        logger=Logger(),
+    )
+
+    assert [row.step_status for row in step_rows] == [
+        "failed_planning",
+        "success",
+        "success",
+    ]
+    assert np.allclose(decision_stream.current_q_by_step[0], np.zeros(7))
+    assert np.allclose(decision_stream.current_q_by_step[1], np.ones(7))
+    assert np.allclose(decision_stream.current_q_by_step[2], np.full(7, 2.0))
+    assert summary_rows[0].sample_status == "failed"
+    assert summary_rows[0].failed_task_point_id == 0
+    assert summary_rows[0].num_success_steps == 2
+    assert summary_rows[0].num_failed_steps == 1
+
+
+def _fake_trajectory_msg(joint_names, positions_by_point):
+    points = []
+    for index, positions in enumerate(positions_by_point):
+        points.append(
+            SimpleNamespace(
+                positions=list(positions),
+                velocities=[],
+                accelerations=[],
+                time_from_start=SimpleNamespace(sec=int(index), nanosec=0),
+            )
+        )
+    return SimpleNamespace(
+        joint_trajectory=SimpleNamespace(
+            joint_names=list(joint_names),
+            points=points,
+        )
+    )
+
+
+def test_visual_trace_records_initial_end_effector_fk(monkeypatch, tmp_path) -> None:
+    class FakeState:
+        def get_pose(self, link_name):
+            assert link_name == "tool0"
+            return SimpleNamespace(
+                position=SimpleNamespace(x=1.0, y=2.0, z=3.0),
+                orientation=SimpleNamespace(x=0.1, y=0.2, z=0.3, w=0.9),
+            )
+
+    class FakeContext:
+        tip_link = "tool0"
+
+    class Logger:
+        warnings = []
+
+        def info(self, _message):
+            pass
+
+        def warning(self, message):
+            self.warnings.append(str(message))
+
+    monkeypatch.setattr(robot_context, "make_robot_state", lambda _ctx, _q: FakeState())
+    recorder = VisualTraceRecorder(
+        enabled=True,
+        output_path=tmp_path / "visual_trace_sample.json",
+        experiment={},
+        robot_context=FakeContext(),
+        logger=Logger(),
+    )
+    sample = SimpleNamespace(
+        sample_id=1,
+        sample_index=0,
+        initial_q=np.zeros(7),
+        task_points=[],
+    )
+
+    sample_trace = recorder.start_sample(sample)
+
+    assert sample_trace["initial_end_effector"] == {
+        "available": True,
+        "tip_link": "tool0",
+        "pose_xyzw": [1.0, 2.0, 3.0, 0.1, 0.2, 0.3, 0.9],
+        "source": "moveit_robot_state_fk",
+        "reason": "",
+    }
+
+
+def test_visual_trace_writes_first_failed_sample_after_more_than_two_successes(tmp_path) -> None:
+    joint_names = [f"j{i}" for i in range(7)]
+
+    class FakeTaskStream:
+        def __init__(self) -> None:
+            self.samples = [
+                TaskSample(
+                    sample_id=1,
+                    sample_index=0,
+                    initial_q=np.zeros(7),
+                    task_points=tuple(
+                        TaskPoint(
+                            point_id=100 + index,
+                            pose_xyzw=[float(index), 0.0, 0.1, 0.0, 0.0, 0.0, 1.0],
+                            name=f"short-{index}",
+                            sample_index=0,
+                            task_point_index=index,
+                        )
+                        for index in range(3)
+                    ),
+                ),
+                TaskSample(
+                    sample_id=2,
+                    sample_index=1,
+                    initial_q=np.zeros(7),
+                    task_points=tuple(
+                        TaskPoint(
+                            point_id=200 + index,
+                            pose_xyzw=[float(index), 0.2, 0.3, 0.0, 0.0, 0.0, 1.0],
+                            name=f"target-{index}",
+                            sample_index=1,
+                            task_point_index=index,
+                        )
+                        for index in range(4)
+                    ),
+                ),
+            ]
+
+        def iter_samples(self):
+            yield from self.samples
+
+    class FakeDecisionStream:
+        def decide(self, *, current_q, task_point, sample_id, task_point_id):
+            del current_q, task_point
+            value = float(int(sample_id) * 10 + int(task_point_id) + 1)
+            return DecisionResult(
+                chosen_q=np.full(7, value),
+                chosen_path_rank=0,
+                decision_time_sec=0.1,
+                edge_collision_status=0,
+                num_collision_rejected=0,
+                step_status="success",
+            )
+
+    class FakeExecutionStream:
+        def execute(self, *, start_q, goal_q, planning_result):
+            del planning_result
+            goal_value = float(np.asarray(goal_q, dtype=float)[0])
+            if goal_value in {13.0, 24.0}:
+                return ExecutionResult(
+                    -1.0,
+                    "failed_planning",
+                    0.01,
+                    np.asarray(start_q, dtype=float),
+                    "plan failed",
+                )
+            return ExecutionResult(
+                0.25,
+                "success",
+                0.01,
+                np.asarray(goal_q, dtype=float),
+                "",
+                trajectory_msg=_fake_trajectory_msg(
+                    joint_names,
+                    [np.asarray(start_q, dtype=float), np.asarray(goal_q, dtype=float)],
+                ),
+            )
+
+    class FakeRobotContext:
+        def __init__(self) -> None:
+            self.joint_names = list(joint_names)
+            self.limit_mode = "hard"
+            self.lower_bounds = np.full(7, -2.0)
+            self.upper_bounds = np.full(7, 2.0)
+            self.group = "panda_arm"
+            self.tip_link = "panda_link8"
+            self.collision_checker = None
+
+    class Logger:
+        def info(self, _message):
+            pass
+
+        def warning(self, _message):
+            pass
+
+    trace_path = tmp_path / "visual_trace_sample.json"
+    recorder = VisualTraceRecorder(
+        enabled=True,
+        output_path=trace_path,
+        experiment={"method": "relaxedik", "soft_limit": False},
+        robot_context=FakeRobotContext(),
+        interpolation_steps=5,
+        logger=Logger(),
+    )
+
+    _run_pipeline(
+        task_stream=FakeTaskStream(),
+        decision_stream=FakeDecisionStream(),
+        execution_stream=FakeExecutionStream(),
+        method="relaxedik",
+        mcc_mode="none",
+        window_size=1,
+        logger=Logger(),
+        visual_trace_recorder=recorder,
+    )
+
+    data = json.loads(trace_path.read_text(encoding="utf-8"))
+
+    assert data["schema_version"] == "future_window_visual_trace.v1"
+    assert data["experiment"]["method"] == "relaxedik"
+    assert data["robot"]["joint_names"] == joint_names
+    assert data["robot"]["limit_mode"] == "hard"
+    assert data["sample"]["sample_id"] == 2
+    assert data["sample"]["summary"]["num_success_steps"] == 3
+    assert data["sample"]["summary"]["num_failed_steps"] == 1
+    assert data["sample"]["summary"]["sample_status"] == "failed"
+    assert data["sample"]["initial_end_effector"]["available"] is False
+    assert len(data["sample"]["task_points"]) == 4
+    assert data["sample"]["task_points"][3]["pose_xyzw"] == [3.0, 0.2, 0.3, 0.0, 0.0, 0.0, 1.0]
+    assert len(data["sample"]["steps"]) == 4
+    assert data["sample"]["steps"][0]["q_current"] == [0.0] * 7
+    assert data["sample"]["steps"][0]["q_chosen"] == [21.0] * 7
+    assert data["sample"]["steps"][0]["execution"]["trajectory"]["joint_names"] == joint_names
+    assert len(data["sample"]["steps"][0]["execution"]["trajectory"]["points"]) == 2
+    assert data["sample"]["steps"][3]["step_status"] == "failed_planning"
+    assert data["sample"]["steps"][3]["failure_reason"] == "plan failed"
+    assert data["failed_diagnostic_path"]["type"] == "diagnostic_interpolation"
+    assert data["failed_diagnostic_path"]["task_point_id"] == 3
+    assert len(data["failed_diagnostic_path"]["waypoints"]) == 5
+    assert data["failed_diagnostic_path"]["waypoints"][0] == [23.0] * 7
+    assert data["failed_diagnostic_path"]["waypoints"][-1] == [24.0] * 7
+    assert data["failed_diagnostic_path"]["collision"]["available"] is False
+
+
+def test_visual_trace_does_not_write_when_failed_sample_has_only_two_successes(tmp_path) -> None:
+    class FakeTaskStream:
+        sample = TaskSample(
+            sample_id=1,
+            sample_index=0,
+            initial_q=np.zeros(7),
+            task_points=tuple(
+                TaskPoint(point_id=index, pose_xyzw=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+                for index in range(3)
+            ),
+        )
+
+        def iter_samples(self):
+            yield self.sample
+
+    class FakeDecisionStream:
+        def decide(self, *, current_q, task_point, sample_id, task_point_id):
+            del current_q, task_point, sample_id
+            return DecisionResult(
+                chosen_q=np.full(7, float(task_point_id + 1)),
+                chosen_path_rank=0,
+                decision_time_sec=0.1,
+                edge_collision_status=0,
+                num_collision_rejected=0,
+                step_status="success",
+            )
+
+    class FakeExecutionStream:
+        def execute(self, *, start_q, goal_q, planning_result):
+            del planning_result
+            if float(np.asarray(goal_q, dtype=float)[0]) == 3.0:
+                return ExecutionResult(
+                    -1.0,
+                    "failed_planning",
+                    0.01,
+                    np.asarray(start_q, dtype=float),
+                    "plan failed",
+                )
+            return ExecutionResult(0.25, "success", 0.01, np.asarray(goal_q, dtype=float), "")
+
+    class Logger:
+        def info(self, _message):
+            pass
+
+        def warning(self, _message):
+            pass
+
+    trace_path = tmp_path / "visual_trace_sample.json"
+    recorder = VisualTraceRecorder(
+        enabled=True,
+        output_path=trace_path,
+        experiment={},
+        robot_context=None,
+        interpolation_steps=5,
+        logger=Logger(),
+    )
+
+    _run_pipeline(
+        task_stream=FakeTaskStream(),
+        decision_stream=FakeDecisionStream(),
+        execution_stream=FakeExecutionStream(),
+        method="relaxedik",
+        mcc_mode="none",
+        window_size=1,
+        logger=Logger(),
+        visual_trace_recorder=recorder,
+    )
+
+    assert not trace_path.exists()
+
+
+def test_visual_trace_rviz_player_prefers_trajectory_then_failed_diagnostic_path() -> None:
+    trace = {
+        "robot": {"joint_names": ["j0", "j1"]},
+        "sample": {
+            "steps": [
+                {
+                    "q_current": [0.0, 0.0],
+                    "q_chosen": [1.0, 1.0],
+                    "execution": {
+                        "trajectory": {
+                            "joint_names": ["j0", "j1"],
+                            "points": [
+                                {"positions": [0.0, 0.0]},
+                                {"positions": [1.0, 1.0]},
+                            ],
+                        }
+                    },
+                    "task_point_id": 0,
+                },
+                {
+                    "q_current": [1.0, 1.0],
+                    "q_chosen": [2.0, 2.0],
+                    "execution": {"trajectory": None},
+                    "task_point_id": 1,
+                },
+            ]
+        },
+        "failed_diagnostic_path": {
+            "task_point_id": 1,
+            "waypoints": [[1.0, 1.0], [1.5, 1.5], [2.0, 2.0]],
+        },
+    }
+
+    frames = _build_animation_frames(trace)
+
+    assert [frame["source"] for frame in frames] == [
+        "pilz_ptp_trajectory",
+        "pilz_ptp_trajectory",
+        "diagnostic_interpolation",
+        "diagnostic_interpolation",
+        "diagnostic_interpolation",
+    ]
+    assert frames[-1]["positions"] == [2.0, 2.0]
+
+
+def _install_fake_marker_messages(monkeypatch):
+    geometry_module = ModuleType("geometry_msgs")
+    geometry_msg_module = ModuleType("geometry_msgs.msg")
+    visualization_module = ModuleType("visualization_msgs")
+    visualization_msg_module = ModuleType("visualization_msgs.msg")
+
+    class Point:
+        def __init__(self) -> None:
+            self.x = 0.0
+            self.y = 0.0
+            self.z = 0.0
+
+    class Marker:
+        ADD = 0
+        LINE_STRIP = 4
+        SPHERE = 2
+        TEXT_VIEW_FACING = 9
+
+        def __init__(self) -> None:
+            self.header = SimpleNamespace(frame_id="")
+            self.ns = ""
+            self.id = 0
+            self.type = 0
+            self.action = 0
+            self.scale = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+            self.color = SimpleNamespace(r=0.0, g=0.0, b=0.0, a=0.0)
+            self.points = []
+            self.pose = SimpleNamespace(
+                position=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=0.0),
+            )
+            self.text = ""
+
+    class MarkerArray:
+        def __init__(self) -> None:
+            self.markers = []
+
+    geometry_msg_module.Point = Point
+    geometry_module.msg = geometry_msg_module
+    visualization_msg_module.Marker = Marker
+    visualization_msg_module.MarkerArray = MarkerArray
+    visualization_module.msg = visualization_msg_module
+    monkeypatch.setitem(sys.modules, "geometry_msgs", geometry_module)
+    monkeypatch.setitem(sys.modules, "geometry_msgs.msg", geometry_msg_module)
+    monkeypatch.setitem(sys.modules, "visualization_msgs", visualization_module)
+    monkeypatch.setitem(sys.modules, "visualization_msgs.msg", visualization_msg_module)
+    return Marker
+
+
+def test_visual_trace_rviz_markers_show_all_task_points_by_status(monkeypatch) -> None:
+    marker_cls = _install_fake_marker_messages(monkeypatch)
+    trace = {
+        "sample": {
+            "summary": {"failed_task_point_id": 3},
+            "initial_end_effector": {
+                "available": True,
+                "tip_link": "panda_link8",
+                "pose_xyzw": [9.0, 8.0, 7.0, 0.0, 0.0, 0.0, 1.0],
+            },
+            "task_points": [
+                {
+                    "name": f"p{index}",
+                    "task_point_index": index,
+                    "pose_xyzw": [float(index), 0.0, 0.2, 0.0, 0.0, 0.0, 1.0],
+                }
+                for index in range(6)
+            ],
+            "steps": [
+                {"task_point_id": 0, "step_status": "success"},
+                {"task_point_id": 1, "step_status": "success"},
+                {"task_point_id": 2, "step_status": "success"},
+                {"task_point_id": 3, "step_status": "failed_planning"},
+                {"task_point_id": 4, "step_status": "success"},
+            ],
+        }
+    }
+
+    marker_array = _make_task_point_markers(trace, frame_id="panda_link0")
+
+    task_spheres = [
+        marker
+        for marker in marker_array.markers
+        if marker.ns == "visual_trace_task_points" and marker.type == marker_cls.SPHERE
+    ]
+    task_labels = [
+        marker
+        for marker in marker_array.markers
+        if marker.ns == "visual_trace_task_labels" and marker.type == marker_cls.TEXT_VIEW_FACING
+    ]
+    start_markers = [
+        marker
+        for marker in marker_array.markers
+        if marker.ns == "visual_trace_start_ee"
+    ]
+
+    assert len(task_spheres) == 6
+    assert task_spheres[0].color.g > 0.8
+    assert task_spheres[2].color.g > 0.8
+    assert task_spheres[3].color.r > 0.9
+    assert task_spheres[3].color.a == 1.0
+    assert task_spheres[4].color.g > 0.8
+    assert task_spheres[5].scale.x < task_spheres[0].scale.x
+    assert task_labels[3].text == "FAILED p3"
+    assert task_labels[5].color.a < 0.5
+    assert len(start_markers) == 2
+    assert start_markers[0].pose.position.x == 9.0
+    assert start_markers[1].text == "start EE (panda_link8)"
+
+
+def test_visual_trace_rviz_task_points_all_success_without_failed_id() -> None:
+    assert _task_point_status({"task_point_index": 0}, 0, -1) == "success"
+    assert _task_point_status({"task_point_index": 5}, 5, -1) == "success"
+    assert (
+        _task_point_status(
+            {"task_point_index": 4},
+            4,
+            failed_task_point_id=3,
+            step_status_by_task_point={3: "failed_planning", 4: "success"},
+        )
+        == "success"
+    )
+    assert (
+        _task_point_status(
+            {"task_point_index": 5},
+            5,
+            failed_task_point_id=3,
+            step_status_by_task_point={3: "failed_planning", 4: "success"},
+        )
+        == "pending"
+    )
 
 
 def test_fwik_decision_stream_uses_resident_edge_predictor() -> None:
@@ -459,7 +1301,7 @@ def test_fwik_decision_stream_uses_resident_edge_predictor() -> None:
     assert predictor.calls == 2
 
 
-def test_fwik_decision_stream_model_filter_falls_back_when_all_paths_collide() -> None:
+def test_fwik_decision_stream_model_filter_fails_when_fallback_has_no_path() -> None:
     class Predictor:
         def __init__(self) -> None:
             self.calls = 0
@@ -495,13 +1337,145 @@ def test_fwik_decision_stream_model_filter_falls_back_when_all_paths_collide() -
         task_point_id=0,
     )
 
+    assert result.chosen_q is None
+    assert result.chosen_path_rank == -1
+    assert result.edge_collision_status == 1
+    assert result.num_collision_rejected == 2
+    assert result.step_status == "failed_edge_collision"
+    assert predictor.calls == 2
+    assert logger.messages
+
+
+def test_fwik_first_edge_fallback_selects_path_without_decision_planning() -> None:
+    class Predictor:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def predict_edge(self, q_from, q_to):
+            edge = (float(np.asarray(q_from)[0]), float(np.asarray(q_to)[0]))
+            self.calls.append(edge)
+            return (0.9, 1) if edge in {(1.0, 9.0), (2.0, 9.0)} else (0.1, 0)
+
+    class Planner:
+        def plan(self, _start_q, _goal_q):
+            raise AssertionError("fallback decision should not use Pilz planning search")
+
+    predictor = Predictor()
+    stream = FWIKDecisionStream(
+        config=FutureWindowIKConfig(window_size=2),
+        ik_solver=object(),
+        edge_collision_predictor=predictor,
+        pilz_planner=Planner(),
+        col_win_size=2,
+    )
+    stream._rank_runtime_paths = lambda _current_q, _window_points: [  # noqa: SLF001
+        RankedCandidatePath(
+            1.0,
+            (0, 0),
+            (np.full(7, 1.0), np.full(7, 9.0)),
+            (),
+        ),
+        RankedCandidatePath(
+            2.0,
+            (1, 0),
+            (np.full(7, 2.0), np.full(7, 9.0)),
+            (),
+        ),
+    ]
+
+    result = stream.decide(
+        current_q=np.zeros(7),
+        window_points=(),
+        sample_id=1,
+        task_point_id=0,
+    )
+
     assert result.step_status == "success"
     assert result.chosen_path_rank == 1
     assert result.edge_collision_status == 1
     assert result.num_collision_rejected == 2
-    assert np.allclose(result.chosen_q, np.ones(7))
-    assert predictor.calls == 2
-    assert logger.messages
+    assert result.planning_result is None
+    assert result.trajectory_duration_sec == -1.0
+    assert np.allclose(result.chosen_q, np.full(7, 1.0))
+    assert predictor.calls == [(0.0, 1.0), (1.0, 9.0), (0.0, 2.0), (2.0, 9.0)]
+
+
+def test_fwik_edge_collision_has_no_fallback_when_col_win_size_is_one() -> None:
+    class Predictor:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def predict_edge(self, q_from, q_to):
+            edge = (float(np.asarray(q_from)[0]), float(np.asarray(q_to)[0]))
+            self.calls.append(edge)
+            return (0.9, 1)
+
+    class Planner:
+        def plan(self, _start_q, _goal_q):
+            raise AssertionError("col_win_size=1 should fail before planning")
+
+    predictor = Predictor()
+    stream = FWIKDecisionStream(
+        config=FutureWindowIKConfig(window_size=2),
+        ik_solver=object(),
+        edge_collision_predictor=predictor,
+        pilz_planner=Planner(),
+        col_win_size=1,
+    )
+    stream._rank_runtime_paths = lambda _current_q, _window_points: [  # noqa: SLF001
+        RankedCandidatePath(1.0, (0, 0), (np.full(7, 1.0), np.full(7, 3.0)), ()),
+        RankedCandidatePath(2.0, (1, 0), (np.full(7, 2.0), np.full(7, 4.0)), ()),
+    ]
+
+    result = stream.decide(
+        current_q=np.zeros(7),
+        window_points=(),
+        sample_id=1,
+        task_point_id=0,
+    )
+
+    assert result.chosen_q is None
+    assert result.chosen_path_rank == -1
+    assert result.edge_collision_status == 1
+    assert result.num_collision_rejected == 2
+    assert result.step_status == "failed_edge_collision"
+    assert predictor.calls == [(0.0, 1.0), (0.0, 2.0)]
+
+
+def test_fwik_first_edge_fallback_fails_when_first_edges_collide() -> None:
+    class Predictor:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def predict_edge(self, q_from, q_to):
+            edge = (float(np.asarray(q_from)[0]), float(np.asarray(q_to)[0]))
+            self.calls.append(edge)
+            return (0.9, 1) if edge in {(0.0, 1.0), (0.0, 2.0)} else (0.1, 0)
+
+    predictor = Predictor()
+    stream = FWIKDecisionStream(
+        config=FutureWindowIKConfig(window_size=2),
+        ik_solver=object(),
+        edge_collision_predictor=predictor,
+        col_win_size=2,
+    )
+    stream._rank_runtime_paths = lambda _current_q, _window_points: [  # noqa: SLF001
+        RankedCandidatePath(1.0, (0, 0), (np.full(7, 1.0), np.full(7, 3.0)), ()),
+        RankedCandidatePath(2.0, (1, 0), (np.full(7, 2.0), np.full(7, 4.0)), ()),
+    ]
+
+    result = stream.decide(
+        current_q=np.zeros(7),
+        window_points=(),
+        sample_id=1,
+        task_point_id=0,
+    )
+
+    assert result.chosen_q is None
+    assert result.edge_collision_status == 1
+    assert result.num_collision_rejected == 2
+    assert result.step_status == "failed_edge_collision"
+    assert predictor.calls == [(0.0, 1.0), (0.0, 2.0)]
 
 
 def test_fwik_runtime_ranking_keeps_top_future_paths_per_first_candidate() -> None:
@@ -784,6 +1758,90 @@ def test_fwik_sample_layer_reuses_robot_state_across_attempts() -> None:
                 sys.modules[name] = module
 
 
+def test_fwik_sample_layer_uses_soft_bounds_for_seed_and_solution(monkeypatch) -> None:
+    class FakePose:
+        def __init__(self) -> None:
+            self.position = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+            self.orientation = SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0)
+
+    class FakeRobotState:
+        instances = []
+
+        def __init__(self, _robot_model) -> None:
+            type(self).instances.append(self)
+            self.positions = np.zeros(7, dtype=float)
+            self.seed_history = []
+            self.ik_calls = 0
+
+        def set_to_default_values(self) -> None:
+            self.positions = np.zeros(7, dtype=float)
+
+        def set_joint_group_positions(self, _group, values) -> None:
+            self.positions = np.asarray(values, dtype=float)
+            self.seed_history.append(self.positions.copy())
+
+        def set_from_ik(self, _group, _pose_msg, _tip_link, _timeout_s) -> bool:
+            self.ik_calls += 1
+            value = 0.75 if self.ik_calls == 1 else 0.25
+            self.positions = np.full(7, value, dtype=float)
+            return True
+
+        def update(self) -> None:
+            return None
+
+        def get_joint_group_positions(self, _group):
+            return self.positions
+
+    class Ctx:
+        dof = 7
+        robot_model = object()
+        group = "arm"
+        tip_link = "tool"
+        joint_names = [f"j{i}" for i in range(7)]
+        lower_bounds = np.full(7, -0.5, dtype=float)
+        upper_bounds = np.full(7, 0.5, dtype=float)
+        velocity_limits = np.ones(7, dtype=float)
+        acceleration_limits = np.ones(7, dtype=float)
+        collision_checker = None
+        collision_checker_reason = ""
+
+    moveit_module = ModuleType("moveit")
+    moveit_core_module = ModuleType("moveit.core")
+    robot_state_module = ModuleType("moveit.core.robot_state")
+    robot_state_module.RobotState = FakeRobotState
+    geometry_module = ModuleType("geometry_msgs")
+    geometry_msg_module = ModuleType("geometry_msgs.msg")
+    geometry_msg_module.Pose = FakePose
+
+    monkeypatch.setitem(sys.modules, "moveit", moveit_module)
+    monkeypatch.setitem(sys.modules, "moveit.core", moveit_core_module)
+    monkeypatch.setitem(sys.modules, "moveit.core.robot_state", robot_state_module)
+    monkeypatch.setitem(sys.modules, "geometry_msgs", geometry_module)
+    monkeypatch.setitem(sys.modules, "geometry_msgs.msg", geometry_msg_module)
+
+    solver = FutureWindowIK(
+        Ctx(),
+        FutureWindowIKConfig(
+            candidate_count=1,
+            max_attempts_per_point=2,
+            require_singularity_check=False,
+        ),
+    )
+    layer = solver._sample_layer(  # noqa: SLF001
+        TaskPoint(point_id=1, pose_xyzw=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    )
+
+    assert len(layer.candidates) == 1
+    assert np.allclose(layer.candidates[0].joint_positions, np.full(7, 0.25))
+    assert not solver._within_bounds(np.full(7, 0.75))  # noqa: SLF001
+    seed_history = FakeRobotState.instances[0].seed_history
+    assert len(seed_history) == 2
+    assert all(
+        np.all(seed >= Ctx.lower_bounds) and np.all(seed <= Ctx.upper_bounds)
+        for seed in seed_history
+    )
+
+
 def test_fwik_edge_screening_reuses_checked_edges() -> None:
     class Predictor:
         def __init__(self) -> None:
@@ -910,6 +1968,41 @@ def test_fwik_edge_collision_window_limits_detection_and_prefill() -> None:
     assert status == 0
     assert rejected == 0
     assert predictor.batches == [[(0.0, 1.0), (1.0, 2.0)]]
+
+
+def test_fwik_edge_screening_falls_back_to_first_edge_only() -> None:
+    class Predictor:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def predict_edge(self, q_from, q_to):
+            edge = (float(np.asarray(q_from)[0]), float(np.asarray(q_to)[0]))
+            self.calls.append(edge)
+            return (0.9, 1) if edge in {(1.0, 9.0), (2.0, 9.0)} else (0.1, 0)
+
+    predictor = Predictor()
+    stream = FWIKDecisionStream(
+        config=FutureWindowIKConfig(window_size=2),
+        ik_solver=object(),
+        edge_collision_predictor=predictor,
+        col_win_size=2,
+    )
+    ranked_paths = [
+        RankedCandidatePath(1.0, (0, 0), (np.full(7, 1.0), np.full(7, 9.0)), ()),
+        RankedCandidatePath(2.0, (1, 0), (np.full(7, 2.0), np.full(7, 9.0)), ()),
+    ]
+
+    accepted, status, rejected = stream._edge_collision_screened_paths(  # noqa: SLF001
+        current_q=np.zeros(7),
+        ranked_paths=ranked_paths,
+        sample_id=1,
+        task_point_id=0,
+    )
+
+    assert [path_rank for path_rank, _path in accepted] == [1]
+    assert status == 1
+    assert rejected == 2
+    assert predictor.calls == [(0.0, 1.0), (1.0, 9.0), (0.0, 2.0), (2.0, 9.0)]
 
 
 def test_fwik_edge_collision_window_rejects_invalid_bounds() -> None:
@@ -1212,6 +2305,61 @@ def test_fwik_decision_stream_retries_next_distinct_ik_when_pilz_fails() -> None
     assert np.allclose(planner.calls[1], np.full(7, 2.0))
 
 
+def test_mcc_uses_soft_bounds_for_seed_and_validation() -> None:
+    class Ctx:
+        dof = 7
+        lower_bounds = np.full(7, -0.5, dtype=float)
+        upper_bounds = np.full(7, 0.5, dtype=float)
+
+    class Solver:
+        ctx = Ctx()
+
+    stream = MCCDecisionStream(
+        config=FutureWindowIKConfig(),
+        ik_solver=Solver(),
+        pilz_planner=object(),
+    )
+
+    seed = stream._sample_seed(np.random.default_rng(1))  # noqa: SLF001
+
+    assert np.all(seed >= Ctx.lower_bounds)
+    assert np.all(seed <= Ctx.upper_bounds)
+    assert stream._within_bounds(np.full(7, 0.5))  # noqa: SLF001
+    assert not stream._within_bounds(np.full(7, 0.75))  # noqa: SLF001
+    with pytest.raises(ValueError, match="soft joint limits"):
+        stream._validate_current_q(np.full(7, 0.75))  # noqa: SLF001
+
+
+def test_fwik_and_mcc_error_text_uses_hard_limit_mode() -> None:
+    class Ctx:
+        dof = 7
+        lower_bounds = np.full(7, -0.5, dtype=float)
+        upper_bounds = np.full(7, 0.5, dtype=float)
+        velocity_limits = np.ones(7, dtype=float)
+        acceleration_limits = np.ones(7, dtype=float)
+        collision_checker = None
+        collision_checker_reason = ""
+        limit_mode = "hard"
+
+    fwik = FutureWindowIK(
+        Ctx(),
+        FutureWindowIKConfig(require_collision_checker=False),
+    )
+    with pytest.raises(ValueError, match="hard joint limits"):
+        fwik._validate_current_q(np.full(7, 0.75))  # noqa: SLF001
+
+    class Solver:
+        ctx = Ctx()
+
+    mcc = MCCDecisionStream(
+        config=FutureWindowIKConfig(),
+        ik_solver=Solver(),
+        pilz_planner=object(),
+    )
+    with pytest.raises(ValueError, match="hard joint limits"):
+        mcc._validate_current_q(np.full(7, 0.75))  # noqa: SLF001
+
+
 def test_mcc_nearest_tries_sorted_candidates_until_plan_succeeds() -> None:
     class Plan:
         def __init__(self, status, trajectory_time_s, note=""):
@@ -1397,7 +2545,126 @@ def test_relaxedik_decision_stream_calls_resident_solver_once() -> None:
     assert solver.solve_calls == [([0.4, 0.0, 0.5], [0.0, 0.0, 0.0, 1.0], [0.0] * 6)]
 
 
+def test_relaxedik_decision_stream_requires_bounds() -> None:
+    class Solver:
+        def solve_position(self, *_args):
+            return [0.0] * 7
+
+    class MissingBoundsCtx:
+        dof = 7
+
+    with pytest.raises(ValueError, match="robot context"):
+        RelaxedIKDecisionStream(
+            config=FutureWindowIKConfig(),
+            relaxedik_solver_or_node=Solver(),
+        )
+
+    with pytest.raises(ValueError, match="lower_bounds"):
+        RelaxedIKDecisionStream(
+            config=FutureWindowIKConfig(),
+            relaxedik_solver_or_node=Solver(),
+            robot_model=MissingBoundsCtx(),
+        )
+
+
+def test_relaxedik_decision_stream_rejects_solution_outside_soft_bounds() -> None:
+    class Ctx:
+        dof = 7
+        lower_bounds = np.full(7, -0.5)
+        upper_bounds = np.full(7, 0.5)
+        limit_mode = "soft"
+
+    class Solver:
+        def reset(self, _q):
+            pass
+
+        def solve_position(self, *_args):
+            return [0.75] * 7
+
+    stream = RelaxedIKDecisionStream(
+        config=FutureWindowIKConfig(),
+        relaxedik_solver_or_node=Solver(),
+        robot_model=Ctx(),
+    )
+    result = stream.decide(
+        current_q=np.zeros(7),
+        task_point=TaskPoint(point_id=1, pose_xyzw=[0.4, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0]),
+        sample_id=1,
+        task_point_id=0,
+    )
+
+    assert result.chosen_q is None
+    assert result.step_status == "failed_relaxedik_solve"
+    assert "soft joint limits" in result.failure_reason
+
+
+def test_relaxedik_decision_stream_allows_soft_outside_solution_in_hard_mode() -> None:
+    class Ctx:
+        dof = 7
+        lower_bounds = np.full(7, -2.0)
+        upper_bounds = np.full(7, 2.0)
+        limit_mode = "hard"
+
+    class Solver:
+        def reset(self, _q):
+            pass
+
+        def solve_position(self, *_args):
+            return [0.75] * 7
+
+    stream = RelaxedIKDecisionStream(
+        config=FutureWindowIKConfig(),
+        relaxedik_solver_or_node=Solver(),
+        robot_model=Ctx(),
+    )
+    result = stream.decide(
+        current_q=np.zeros(7),
+        task_point=TaskPoint(point_id=1, pose_xyzw=[0.4, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0]),
+        sample_id=1,
+        task_point_id=0,
+    )
+
+    assert result.step_status == "success"
+    assert np.allclose(result.chosen_q, np.full(7, 0.75))
+
+
+def test_relaxedik_decision_stream_rejects_solution_outside_hard_bounds() -> None:
+    class Ctx:
+        dof = 7
+        lower_bounds = np.full(7, -0.5)
+        upper_bounds = np.full(7, 0.5)
+        limit_mode = "hard"
+
+    class Solver:
+        def reset(self, _q):
+            pass
+
+        def solve_position(self, *_args):
+            return [0.75] * 7
+
+    stream = RelaxedIKDecisionStream(
+        config=FutureWindowIKConfig(),
+        relaxedik_solver_or_node=Solver(),
+        robot_model=Ctx(),
+    )
+    result = stream.decide(
+        current_q=np.zeros(7),
+        task_point=TaskPoint(point_id=1, pose_xyzw=[0.4, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0]),
+        sample_id=1,
+        task_point_id=0,
+    )
+
+    assert result.chosen_q is None
+    assert result.step_status == "failed_relaxedik_solve"
+    assert "hard joint limits" in result.failure_reason
+
+
 def test_relaxedik_decision_stream_reports_solve_failure_contract() -> None:
+    class Ctx:
+        dof = 7
+        lower_bounds = np.full(7, -3.0)
+        upper_bounds = np.full(7, 3.0)
+
     class Solver:
         def reset(self, _q):
             pass
@@ -1408,6 +2675,7 @@ def test_relaxedik_decision_stream_reports_solve_failure_contract() -> None:
     stream = RelaxedIKDecisionStream(
         config=FutureWindowIKConfig(),
         relaxedik_solver_or_node=Solver(),
+        robot_model=Ctx(),
     )
     result = stream.decide(
         current_q=np.zeros(7),
@@ -1455,3 +2723,68 @@ def test_relaxedik_direct_solver_initializes_with_core_as_cwd() -> None:
         assert solver is not None
         assert record_path.read_text(encoding="utf-8") == str(core.resolve())
         assert Path.cwd().resolve() == start_cwd
+
+
+def test_relaxedik_panda_setting_rewrites_to_shared_panda_urdf(monkeypatch, tmp_path) -> None:
+    shared_urdf = tmp_path / "moveit_resources_panda_description" / "urdf" / "panda.urdf"
+    shared_urdf.parent.mkdir(parents=True)
+    shared_urdf.write_text("<robot name='panda'/>", encoding="utf-8")
+    monkeypatch.setattr(robot_context, "resolve_panda_urdf_path", lambda: shared_urdf)
+
+    setting_file = tmp_path / "panda.yaml"
+    original_setting = "\n".join(
+        [
+            "urdf: panda.urdf",
+            "link_radius: 0.05",
+            "base_links:",
+            "  - world",
+            "ee_links:",
+            "  - panda_link8",
+            "starting_config: [0.0, 0.0, 0.0]",
+            "obstacles:",
+            "",
+        ]
+    )
+    setting_file.write_text(original_setting, encoding="utf-8")
+
+    stream = object.__new__(RelaxedIKDecisionStream)
+    effective_setting, effective_urdf = RelaxedIKDecisionStream._prepare_effective_setting_file(
+        stream,
+        setting_file,
+    )
+
+    assert effective_setting != setting_file
+    assert effective_urdf == shared_urdf.resolve()
+    assert str(shared_urdf.resolve()) in effective_setting.read_text(encoding="utf-8")
+    assert "panda_link8" in effective_setting.read_text(encoding="utf-8")
+    assert setting_file.read_text(encoding="utf-8") == original_setting
+
+
+def test_relaxedik_non_panda_setting_is_not_rewritten(monkeypatch, tmp_path) -> None:
+    def _unexpected_panda_resolver():
+        raise AssertionError("Panda URDF resolver should not be used for non-Panda settings")
+
+    monkeypatch.setattr(robot_context, "resolve_panda_urdf_path", _unexpected_panda_resolver)
+    setting_file = tmp_path / "fetch.yaml"
+    setting_file.write_text(
+        "\n".join(
+            [
+                "urdf: fetch.urdf",
+                "base_links:",
+                "  - base_link",
+                "ee_links:",
+                "  - wrist_roll_link",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    stream = object.__new__(RelaxedIKDecisionStream)
+    effective_setting, effective_urdf = RelaxedIKDecisionStream._prepare_effective_setting_file(
+        stream,
+        setting_file,
+    )
+
+    assert effective_setting == setting_file
+    assert effective_urdf is None

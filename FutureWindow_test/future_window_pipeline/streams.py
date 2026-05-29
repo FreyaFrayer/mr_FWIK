@@ -43,6 +43,7 @@ class _SuffixPath:
 class _EdgeCollisionScreeningState:
     current: np.ndarray
     ranked_paths: Sequence[RankedCandidatePath]
+    edge_limit: int
     edge_cache: OrderedDict[tuple[float, ...], PathCollisionPrediction] = field(
         default_factory=OrderedDict
     )
@@ -73,6 +74,7 @@ class ExecutionResult:
     planning_elapsed_sec: float
     final_joint_positions: np.ndarray
     note: str = ""
+    trajectory_msg: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +97,7 @@ class SampleSummary:
     mcc_mode: str
     num_task_points: int
     num_success_steps: int
+    num_failed_steps: int
     sample_status: str
     total_decision_time_sec: float
     total_execution_time_sec: float
@@ -314,6 +317,12 @@ class FWIKDecisionStream:
                     task_point_id=task_point_id,
                 )
             )
+            if not candidate_paths:
+                return self._edge_collision_failure_result(
+                    start_time=start_time,
+                    edge_collision_status=edge_collision_status,
+                    num_collision_rejected=num_collision_rejected,
+                )
             return self._choose_executable_path(
                 current_q=current_q,
                 candidate_paths=candidate_paths,
@@ -348,11 +357,18 @@ class FWIKDecisionStream:
         current_q: Sequence[float],
         ranked_paths: Sequence[RankedCandidatePath],
         sample_id: int,
+        edge_limit: int | None = None,
+        edge_cache: OrderedDict[tuple[float, ...], PathCollisionPrediction] | None = None,
     ) -> _EdgeCollisionScreeningState:
         return _EdgeCollisionScreeningState(
             current=np.asarray(current_q, dtype=float),
             ranked_paths=ranked_paths,
-            edge_cache=self._edge_collision_cache_for_sample(sample_id),
+            edge_limit=int(self.col_win_size if edge_limit is None else edge_limit),
+            edge_cache=(
+                edge_cache
+                if edge_cache is not None
+                else self._edge_collision_cache_for_sample(sample_id)
+            ),
         )
 
     def _edge_collision_cache_for_sample(
@@ -418,12 +434,62 @@ class FWIKDecisionStream:
 
         self._warn(
             "all ranked window paths were predicted colliding; "
-            f"using top-ranked path at sample_id={sample_id} task_point_id={task_point_id}"
+            f"trying first-edge fallback at sample_id={sample_id} task_point_id={task_point_id}"
         )
-        return (
-            [(int(path_rank), path) for path_rank, path in enumerate(ranked_paths, start=1)],
-            1 if state.first_path_has_collision else 0,
-            int(state.num_collision_rejected),
+        fallback_path = self._first_edge_fallback_path(
+            current_q=current_q,
+            ranked_paths=ranked_paths,
+            sample_id=sample_id,
+            edge_cache=state.edge_cache,
+        )
+        if fallback_path is not None:
+            return [fallback_path], 1, int(state.num_collision_rejected)
+
+        self._warn(
+            "first-edge fallback found no collision-free path; "
+            f"failing edge screening at sample_id={sample_id} task_point_id={task_point_id}"
+        )
+        return [], 1, int(state.num_collision_rejected)
+
+    def _first_edge_fallback_path(
+        self,
+        *,
+        current_q: Sequence[float],
+        ranked_paths: Sequence[RankedCandidatePath],
+        sample_id: int,
+        edge_cache: OrderedDict[tuple[float, ...], PathCollisionPrediction],
+    ) -> tuple[int, RankedCandidatePath] | None:
+        if self.col_win_size <= 1:
+            return None
+
+        state = self._make_edge_collision_screening_state(
+            current_q=current_q,
+            ranked_paths=ranked_paths,
+            sample_id=sample_id,
+            edge_limit=1,
+            edge_cache=edge_cache,
+        )
+        for path_rank, path in self._iter_edge_collision_screened_paths(state):
+            if path.q_path:
+                return int(path_rank), path
+        return None
+
+    def _edge_collision_failure_result(
+        self,
+        *,
+        start_time: float,
+        edge_collision_status: int,
+        num_collision_rejected: int,
+        failure_reason: str = "all ranked window paths were predicted colliding",
+    ) -> DecisionResult:
+        return DecisionResult(
+            chosen_q=None,
+            chosen_path_rank=-1,
+            decision_time_sec=float(perf_counter() - start_time),
+            edge_collision_status=int(edge_collision_status),
+            num_collision_rejected=int(num_collision_rejected),
+            step_status="failed_edge_collision",
+            failure_reason=str(failure_reason),
         )
 
     def _iter_edge_collision_screened_paths(
@@ -470,6 +536,7 @@ class FWIKDecisionStream:
                 current=state.current,
                 ranked_paths=[path for _path_rank, path in indexed_paths],
                 edge_cache=state.edge_cache,
+                edge_limit=state.edge_limit,
             )
 
         accepted_paths: list[tuple[int, RankedCandidatePath]] = []
@@ -485,6 +552,7 @@ class FWIKDecisionStream:
                 current=state.current,
                 path=path,
                 edge_cache=state.edge_cache,
+                edge_limit=state.edge_limit,
             )
             if path_rank == 1:
                 state.first_path_has_collision = bool(has_collision)
@@ -505,10 +573,12 @@ class FWIKDecisionStream:
         current: np.ndarray,
         path: RankedCandidatePath,
         edge_cache: OrderedDict[tuple[float, ...], PathCollisionPrediction],
+        edge_limit: int | None = None,
     ) -> tuple[bool, bool]:
         for edge_index, q_from, q_to in self._iter_edge_collision_window_edges(
             current=current,
             path=path,
+            edge_limit=edge_limit,
         ):
             prediction = self._predict_edge_collision(
                 edge_cache=edge_cache,
@@ -562,6 +632,7 @@ class FWIKDecisionStream:
         current: np.ndarray,
         ranked_paths: Sequence[RankedCandidatePath],
         edge_cache: OrderedDict[tuple[float, ...], PathCollisionPrediction],
+        edge_limit: int | None = None,
     ) -> None:
         predictor = self.edge_collision_predictor
         predict_edges = getattr(predictor, "predict_edges", None)
@@ -575,6 +646,7 @@ class FWIKDecisionStream:
             for _edge_index, q_from, q_to in self._iter_edge_collision_window_edges(
                 current=current,
                 path=path,
+                edge_limit=edge_limit,
             ):
                 key = self._edge_collision_cache_key(q_from, q_to)
                 if key in seen:
@@ -619,9 +691,11 @@ class FWIKDecisionStream:
         *,
         current: np.ndarray,
         path: RankedCandidatePath,
+        edge_limit: int | None = None,
     ):
         path_nodes = [np.asarray(current, dtype=float), *path.q_path]
-        edge_count = min(len(path_nodes) - 1, int(self.col_win_size))
+        limit = int(self.col_win_size if edge_limit is None else edge_limit)
+        edge_count = min(len(path_nodes) - 1, limit)
         for edge_index in range(max(0, edge_count)):
             yield int(edge_index), path_nodes[edge_index], path_nodes[edge_index + 1]
 
@@ -707,16 +781,34 @@ class FWIKDecisionStream:
         if state.accepted_count <= 0:
             self._warn(
                 "all ranked window paths were predicted colliding; "
-                f"using top-ranked path at sample_id={sample_id} task_point_id={task_point_id}"
+                f"trying first-edge fallback at sample_id={sample_id} task_point_id={task_point_id}"
             )
-            return self._choose_executable_path(
+            fallback_path = self._first_edge_fallback_path(
                 current_q=current_q,
-                candidate_paths=[
-                    (int(path_rank), path)
-                    for path_rank, path in enumerate(ranked_paths, start=1)
-                ],
+                ranked_paths=ranked_paths,
+                sample_id=sample_id,
+                edge_cache=state.edge_cache,
+            )
+            if fallback_path is not None:
+                path_rank, path = fallback_path
+                return DecisionResult(
+                    chosen_q=np.asarray(path.q_path[0], dtype=float),
+                    chosen_path_rank=int(path_rank),
+                    decision_time_sec=float(perf_counter() - start_time),
+                    edge_collision_status=1,
+                    num_collision_rejected=int(state.num_collision_rejected),
+                    step_status="success",
+                    planning_result=None,
+                    trajectory_duration_sec=-1.0,
+                )
+
+            self._warn(
+                "first-edge fallback found no collision-free path; "
+                f"failing edge screening at sample_id={sample_id} task_point_id={task_point_id}"
+            )
+            return self._edge_collision_failure_result(
                 start_time=start_time,
-                edge_collision_status=1 if state.first_path_has_collision else 0,
+                edge_collision_status=1,
                 num_collision_rejected=int(state.num_collision_rejected),
             )
 
@@ -1070,6 +1162,7 @@ class ExecutionStream:
             planning_elapsed_sec=float(plan.planning_elapsed_s),
             final_joint_positions=np.asarray(goal_q, dtype=float),
             note=str(plan.note),
+            trajectory_msg=getattr(plan, "trajectory_msg", None),
         )
 
 
@@ -1113,12 +1206,14 @@ class PipelineTimer:
             if math.isfinite(float(row.step_overlap_time_sec)) and float(row.step_overlap_time_sec) >= 0.0
         ]
         success_steps = sum(1 for row in step_records if row.step_status == "success")
+        failed_steps = sum(1 for row in step_records if row.step_status != "success")
         return SampleSummary(
             sample_id=int(sample_id),
             method=str(method),
             mcc_mode=str(mcc_mode),
             num_task_points=int(num_task_points),
             num_success_steps=int(success_steps),
+            num_failed_steps=int(failed_steps),
             sample_status=str(sample_status),
             total_decision_time_sec=float(math.fsum(decision_times)),
             total_execution_time_sec=float(math.fsum(execution_times)),

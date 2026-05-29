@@ -6,6 +6,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
+import numpy as np
+
 from future_window_ik.future_window_ik import FutureWindowIK
 from future_window_ik.planning import JointTargetPlanner
 from future_window_ik.robot_context import RobotContext, load_robot_context
@@ -22,6 +24,7 @@ from .streams import (
     StepRecord,
     TaskStream,
 )
+from .visual_trace import VisualTraceRecorder
 
 
 STEP_COLUMNS = [
@@ -42,6 +45,7 @@ SUMMARY_COLUMNS = [
     "mcc_mode",
     "num_task_points",
     "num_success_steps",
+    "num_failed_steps",
     "sample_status",
     "total_decision_time_sec",
     "total_execution_time_sec",
@@ -59,6 +63,45 @@ def _as_bool(value: object) -> bool:
     if isinstance(value, bool):
         return bool(value)
     return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _format_debug_vector(values: object) -> str:
+    try:
+        arr = np.asarray(values, dtype=float).reshape(-1)
+        return np.array2string(arr, precision=6, separator=", ")
+    except Exception:
+        return repr(values)
+
+
+def _warn_relaxedik_planning_failure(
+    *,
+    logger: Any,
+    sample_id: int,
+    task_point_id: int,
+    task_point: Any,
+    current_q: Sequence[float],
+    chosen_q: Sequence[float],
+    execution_note: str,
+) -> None:
+    warning = getattr(logger, "warning", None)
+    if not callable(warning):
+        warning = getattr(logger, "warn", None)
+    if not callable(warning):
+        warning = getattr(logger, "info", None)
+    if not callable(warning):
+        return
+
+    warning(
+        "RelaxedIK planning failure debug: "
+        f"sample_id={int(sample_id)} "
+        f"task_point_id={int(task_point_id)} "
+        f"task_point.point_id={getattr(task_point, 'point_id', '')} "
+        f"task_point.name={getattr(task_point, 'name', '')!r} "
+        f"task_point.pose_xyzw={_format_debug_vector(getattr(task_point, 'pose_xyzw', []))} "
+        f"current_q={_format_debug_vector(current_q)} "
+        f"relaxedik_chosen_q={_format_debug_vector(chosen_q)} "
+        f"execution_note={str(execution_note)}"
+    )
 
 
 def _normalize_method(value: object) -> str:
@@ -203,6 +246,19 @@ def _resolve_csv_path(raw_path: str, *, default_path: Path) -> Path:
     return path
 
 
+def _resolve_visual_trace_path(raw_path: str, *, default_dir: Path) -> Path:
+    raw = str(raw_path or "").strip()
+    default_path = default_dir / "visual_trace_sample.json"
+    if not raw:
+        return default_path
+    path = Path(raw).expanduser()
+    if raw.endswith(("/", "\\")) or path.is_dir():
+        path = path / default_path.name
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    return path
+
+
 def _write_step_csv(path: Path, rows: Sequence[StepRecord]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
@@ -237,6 +293,7 @@ def _write_summary_csv(path: Path, rows: Sequence[SampleSummary]) -> None:
                     "mcc_mode": str(row.mcc_mode),
                     "num_task_points": int(row.num_task_points),
                     "num_success_steps": int(row.num_success_steps),
+                    "num_failed_steps": int(row.num_failed_steps),
                     "sample_status": str(row.sample_status),
                     "total_decision_time_sec": _format_float(row.total_decision_time_sec),
                     "total_execution_time_sec": _format_float(row.total_execution_time_sec),
@@ -296,6 +353,7 @@ def _run_pipeline(
     mcc_mode: str,
     window_size: int,
     logger,
+    visual_trace_recorder: VisualTraceRecorder | None = None,
 ) -> tuple[list[StepRecord], list[SampleSummary]]:
     step_rows: list[StepRecord] = []
     summary_rows: list[SampleSummary] = []
@@ -306,8 +364,15 @@ def _run_pipeline(
         sample_status = "success"
         failed_task_point_id = -1
         failure_reason = ""
+        sample_trace = (
+            visual_trace_recorder.start_sample(sample)
+            if visual_trace_recorder is not None
+            else None
+        )
 
         for task_point_id in range(len(sample.task_points)):
+            task_point = sample.task_points[int(task_point_id)]
+            current_step_q = np.asarray(current_q, dtype=float).copy()
             if method == "fwik":
                 window_points = task_stream.get_window(
                     sample=sample,
@@ -321,7 +386,6 @@ def _run_pipeline(
                     task_point_id=task_point_id,
                 )
             elif method == "mcc":
-                task_point = task_stream.get_task_point(sample=sample, step_id=task_point_id)
                 decision = decision_stream.decide(
                     current_q=current_q,
                     task_point=task_point,
@@ -329,7 +393,6 @@ def _run_pipeline(
                     task_point_id=task_point_id,
                 )
             elif method == "relaxedik":
-                task_point = task_stream.get_task_point(sample=sample, step_id=task_point_id)
                 decision = decision_stream.decide(
                     current_q=current_q,
                     task_point=task_point,
@@ -358,6 +421,17 @@ def _run_pipeline(
                 )
                 sample_step_rows.append(row)
                 step_rows.append(row)
+                if visual_trace_recorder is not None:
+                    visual_trace_recorder.record_step(
+                        sample_trace,
+                        task_point_id=int(task_point_id),
+                        task_point=task_point,
+                        current_q=current_step_q,
+                        decision=decision,
+                        execution=None,
+                        step_status=str(decision.step_status),
+                        failure_reason=decision.failure_reason or decision.step_status,
+                    )
                 sample_status = "failed"
                 failed_task_point_id, failure_reason = _mark_first_failure(
                     failed_task_point_id=failed_task_point_id,
@@ -378,6 +452,16 @@ def _run_pipeline(
             if execution.execution_status != "success":
                 step_status = "failed_planning"
                 sample_status = "failed"
+                if method == "relaxedik":
+                    _warn_relaxedik_planning_failure(
+                        logger=logger,
+                        sample_id=int(sample.sample_id),
+                        task_point_id=int(task_point_id),
+                        task_point=task_point,
+                        current_q=current_q,
+                        chosen_q=decision.chosen_q,
+                        execution_note=execution.note or step_status,
+                    )
                 failed_task_point_id, failure_reason = _mark_first_failure(
                     failed_task_point_id=failed_task_point_id,
                     failure_reason=failure_reason,
@@ -402,9 +486,19 @@ def _run_pipeline(
                 )
                 sample_step_rows.append(row)
                 step_rows.append(row)
-                if method == "mcc":
-                    continue
-                break
+                if visual_trace_recorder is not None:
+                    visual_trace_recorder.record_step(
+                        sample_trace,
+                        task_point_id=int(task_point_id),
+                        task_point=task_point,
+                        current_q=current_step_q,
+                        decision=decision,
+                        execution=execution,
+                        step_status=str(step_status),
+                        failure_reason=execution.note or step_status,
+                    )
+                current_q = np.asarray(decision.chosen_q, dtype=float)
+                continue
             else:
                 execution_time_sec = float(execution.trajectory_duration_sec)
                 step_status = "success"
@@ -426,6 +520,17 @@ def _run_pipeline(
             )
             sample_step_rows.append(row)
             step_rows.append(row)
+            if visual_trace_recorder is not None:
+                visual_trace_recorder.record_step(
+                    sample_trace,
+                    task_point_id=int(task_point_id),
+                    task_point=task_point,
+                    current_q=current_step_q,
+                    decision=decision,
+                    execution=execution,
+                    step_status=str(step_status),
+                    failure_reason="",
+                )
 
             current_q = decision.chosen_q
 
@@ -440,10 +545,13 @@ def _run_pipeline(
             failure_reason=failure_reason,
         )
         summary_rows.append(summary)
+        if visual_trace_recorder is not None:
+            visual_trace_recorder.maybe_write(sample_trace, summary)
         logger.info(
             f"sample {sample.sample_id} finished: "
             f"status={summary.sample_status} "
             f"success_steps={summary.num_success_steps}/{summary.num_task_points} "
+            f"failed_steps={summary.num_failed_steps} "
             f"pipeline_time={summary.total_pipeline_time_sec:.6g}s"
         )
 
@@ -463,6 +571,11 @@ def main() -> None:
         output_dir_arg = str(node.declare_parameter("output_dir", "").value)
         step_csv_arg = str(node.declare_parameter("step_csv", "").value)
         summary_csv_arg = str(node.declare_parameter("summary_csv", "").value)
+        visual_trace = _as_bool(node.declare_parameter("visual_trace", True).value)
+        visual_trace_path_arg = str(node.declare_parameter("visual_trace_path", "").value)
+        visual_trace_interpolation_steps = int(
+            node.declare_parameter("visual_trace_interpolation_steps", 50).value
+        )
         method, mcc_mode = _resolve_method_and_mcc_mode(
             node.declare_parameter("method", "fwik").value,
             node.declare_parameter("mcc_mode", "simple").value,
@@ -478,6 +591,7 @@ def main() -> None:
         sample_id_base = int(node.declare_parameter("sample_id_base", 1).value)
         group = str(node.declare_parameter("group", "panda_arm").value)
         tip_link = str(node.declare_parameter("tip_link", "panda_link8").value)
+        soft_limit = _as_bool(node.declare_parameter("soft_limit", True).value)
 
         config, num_ik_solutions = _make_fwik_config(node)
         require_collision_checker = bool(config.require_collision_checker)
@@ -490,6 +604,7 @@ def main() -> None:
             tip_link=tip_link,
             require_collision_checker=require_collision_checker,
             enable_collision_checker=True,
+            soft_limit=soft_limit,
         )
         task_stream = TaskStream(
             dataset_path=dataset_path,
@@ -511,6 +626,10 @@ def main() -> None:
             window_size=int(config.window_size),
             method=method,
             mcc_mode=mcc_mode,
+        )
+        visual_trace_path = _resolve_visual_trace_path(
+            visual_trace_path_arg,
+            default_dir=summary_csv.parent,
         )
         pilz_planner = JointTargetPlanner(ctx)
         if method == "fwik":
@@ -609,7 +728,27 @@ def main() -> None:
             f"num_points={resolved_num_points} window_size={int(config.window_size)} "
             f"num_ik_solutions={num_ik_solutions} "
             "ik_database=disabled "
-            f"steps_csv={step_csv} summary_csv={summary_csv}"
+            f"steps_csv={step_csv} summary_csv={summary_csv} "
+            f"visual_trace={bool(visual_trace)} visual_trace_path={visual_trace_path}"
+        )
+        visual_trace_recorder = VisualTraceRecorder(
+            enabled=bool(visual_trace),
+            output_path=visual_trace_path,
+            experiment={
+                "method": method,
+                "mcc_mode": mcc_mode,
+                "dataset_path": str(Path(dataset_path).expanduser()),
+                "soft_limit": bool(soft_limit),
+                "group": group,
+                "tip_link": tip_link,
+                "num_sample": int(effective_sample_count),
+                "num_points": int(resolved_num_points),
+                "num_ik_solutions": int(num_ik_solutions),
+                "window_size": int(config.window_size),
+            },
+            robot_context=ctx,
+            interpolation_steps=int(visual_trace_interpolation_steps),
+            logger=node.get_logger(),
         )
 
         step_rows, summary_rows = _run_pipeline(
@@ -620,12 +759,15 @@ def main() -> None:
             mcc_mode=mcc_mode,
             window_size=int(config.window_size),
             logger=node.get_logger(),
+            visual_trace_recorder=visual_trace_recorder,
         )
 
         _write_step_csv(step_csv, step_rows)
         _write_summary_csv(summary_csv, summary_rows)
         node.get_logger().info(f"wrote steps CSV: {step_csv} rows={len(step_rows)}")
         node.get_logger().info(f"wrote summary CSV: {summary_csv} rows={len(summary_rows)}")
+        if bool(visual_trace) and not visual_trace_recorder.captured:
+            node.get_logger().info("visual trace sample not captured: no failed sample with >2 successes")
     finally:
         if task_stream is not None:
             try:

@@ -184,13 +184,13 @@ $$
 
 1. 若 `edge_collision` 未启用，所有 FWIK 排序路径直接进入执行候选集，`num_collision_rejected=0`。
 2. 若至少一条路径通过边碰撞筛选，则仅保留通过筛选的路径，并将 `edge_collision_status` 记录为 0。
-3. 若所有排序路径均被预测为碰撞，则记录 warning，保留原始 FWIK 排序路径作为回退候选集，并将 `edge_collision_status` 记录为 1。该设计将学习模型作为风险过滤器而非硬失败条件，可避免模型误报造成整条样本提前终止。
+3. 若所有排序路径均被预测为碰撞且 `col_win_size>1`，则记录 warning，并降级到只检查首边 `q_cur -> q_0` 的 first-edge fallback；若 first-edge fallback 找到候选，则只输出该候选作为当前步目标，并将 `edge_collision_status` 记录为 1。若 `col_win_size=1` 或 first-edge fallback 仍找不到候选，则当前步状态为 `failed_edge_collision`。
 
 `num_collision_rejected` 记录当前步中被拒绝的候选路径数量。在最终决策结果中，该字段还会累加 Pilz/PTP 规划器拒绝的不同首个 IK 目标数量，因此它反映的是进入最终选择之前被过滤或规划失败的候选数量。
 
 ## 8. Pilz/PTP 可执行性验证与执行时间估计
 
-若配置了 `JointTargetPlanner`，筛选后的候选路径不会被立即执行，而是按排序顺序提取其第一个 IK 目标 \(q_0^{\pi_0}\)，并调用 Pilz/PTP 从当前关节状态规划到该目标。为了避免对相同首个 IK 目标重复规划，算法只尝试彼此不相近的第一步关节目标。
+若配置了 `JointTargetPlanner`，正常通过 `col_win_size` 筛选的候选路径不会被立即执行，而是按排序顺序提取其第一个 IK 目标 \(q_0^{\pi_0}\)，并调用 Pilz/PTP 从当前关节状态规划到该目标。为了避免对相同首个 IK 目标重复规划，算法只尝试彼此不相近的第一步关节目标。first-edge fallback 只选择一个候选目标，不在决策阶段用 Pilz/PTP 继续搜索替代目标；后续执行流仍会对该单一目标做执行规划。
 
 第一条返回有效 trajectory 且轨迹时长有限、非负的候选路径被选为当前步动作。若所有候选首目标均规划失败，则当前步状态为 `failed_planning`，并记录最后一次规划失败原因。若未配置规划器，则系统直接选择筛选后候选路径中的第一条路径。
 
@@ -236,7 +236,7 @@ $$
 | `decision_time_sec` | IK 生成、路径排序、边碰撞筛选和规划验证的总决策耗时 |
 | `execution_time_sec` | Pilz/PTP 轨迹时长；失败时为 -1 |
 | `step_overlap_time_sec` | 重叠流水线模型下的单步时间 |
-| `edge_collision_status` | 0 表示边筛选正常产生候选；1 表示所有路径被预测为碰撞后发生回退，或最终规划阶段失败；-1 表示决策在边筛选前失败 |
+| `edge_collision_status` | 0 表示边筛选正常产生候选；1 表示发生 first-edge fallback、edge-collision 筛选失败，或最终规划阶段失败；-1 表示决策在边筛选前失败 |
 | `num_collision_rejected` | 被边模型筛掉或被规划器拒绝的候选数量 |
 | `step_status` | 当前步状态，如 `success`、`failed_ik_generation`、`failed_planning` |
 
@@ -272,7 +272,8 @@ Input:
        Reject the path if any checked edge is predicted colliding.
        Cache edge predictions and prune branches with colliding first edge.
      If no path remains:
-       Record collision-risk status and fall back to original FWIK ranking.
+       If col_win_size > 1, run first-edge fallback with edge limit 1.
+       If fallback also finds no path, fail the current step.
 
 5. Select executable first IK:
      If Pilz/PTP planner exists:

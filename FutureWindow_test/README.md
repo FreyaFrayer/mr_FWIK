@@ -39,6 +39,10 @@ FutureWindowIK path directly and performs no separate edge-collision filter.
 By default, collision screening is limited to the first `col_win_size:=2`
 adjacent joint-space edges inside the FWIK window; `col_win_size` must be in
 `[1, window_size]`.
+If all ranked paths are rejected and `col_win_size` is greater than 1, FWIK
+falls back to a first-edge-only edge-collision pass before selecting a single
+candidate.  With `col_win_size:=1`, there is no fallback and the step fails if
+all first edges are predicted colliding.
 When enabled, edge checks are progressive: `edge_collision_prefill_paths:=1`
 checks only the top-ranked path first, and `edge_collision_chunk_paths:=8`
 controls how many additional ranked paths are batched if more candidates are

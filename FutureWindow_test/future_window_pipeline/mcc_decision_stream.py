@@ -455,7 +455,8 @@ class MCCDecisionStream:
         if not np.all(np.isfinite(q)):
             raise ValueError("current_q contains non-finite values")
         if not self._within_bounds(q):
-            raise ValueError("current_q is outside robot joint limits")
+            limit_mode = str(getattr(self.ctx, "limit_mode", "soft"))
+            raise ValueError(f"current_q is outside robot {limit_mode} joint limits")
         return q
 
     def _within_bounds(self, q: Sequence[float]) -> bool:

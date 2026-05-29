@@ -43,6 +43,7 @@ class RobotContext:
     tip_link: str
     joint_names: Sequence[str]
     joint_limits: Sequence[JointLimit]
+    limit_mode: str = "soft"
     collision_checker: Optional[Callable[[Any], Optional[bool]]] = None
     path_validity_checker: Optional[Callable[[Any, str], Optional[bool]]] = None
     collision_checker_reason: str = ""
@@ -76,6 +77,7 @@ def load_robot_context(
     tip_link: str = "",
     require_collision_checker: bool = False,
     enable_collision_checker: bool = False,
+    soft_limit: bool = True,
 ) -> RobotContext:
     """Load MoveItPy robot context from injected robot_description parameters."""
 
@@ -98,7 +100,12 @@ def load_robot_context(
             raise RuntimeError("Cannot infer tip_link because JointModelGroup has no link_model_names.")
         tip_link = str(link_names[-1])
 
-    joint_limits = _extract_joint_limits(jmg, joint_names)
+    limit_mode = "soft" if bool(soft_limit) else "hard"
+    joint_limits = _extract_joint_limits(
+        jmg,
+        joint_names,
+        use_soft_limits=bool(soft_limit),
+    )
     ctx_without_collision = RobotContext(
         moveit_py=moveit_py,
         robot_model=robot_model,
@@ -106,6 +113,7 @@ def load_robot_context(
         tip_link=str(tip_link),
         joint_names=joint_names,
         joint_limits=joint_limits,
+        limit_mode=limit_mode,
     )
     should_build_collision_checker = bool(enable_collision_checker or require_collision_checker)
     if should_build_collision_checker:
@@ -124,6 +132,7 @@ def load_robot_context(
         tip_link=str(tip_link),
         joint_names=joint_names,
         joint_limits=joint_limits,
+        limit_mode=limit_mode,
         collision_checker=collision_checker,
         path_validity_checker=path_validity_checker,
         collision_checker_reason=str(reason),
@@ -321,7 +330,7 @@ def _query_path_validity_with_monitor(
     return None
 
 
-def _resolve_panda_urdf_path() -> Path:
+def resolve_panda_urdf_path() -> Path:
     candidates: list[Path] = []
     try:
         from ament_index_python.packages import get_package_share_directory
@@ -347,48 +356,101 @@ def _resolve_panda_urdf_path() -> Path:
     raise FileNotFoundError(f"Could not find Panda URDF. Searched: {searched}")
 
 
-def _load_panda_position_bounds() -> dict[str, tuple[float, float]]:
+def _resolve_panda_urdf_path() -> Path:
+    return resolve_panda_urdf_path()
+
+
+def _load_panda_position_bounds(
+    required_joint_names: Sequence[str] | None = None,
+    *,
+    use_soft_limits: bool = True,
+) -> dict[str, tuple[float, float]]:
     urdf_path = _resolve_panda_urdf_path()
     try:
         root = ET.parse(str(urdf_path)).getroot()
     except ET.ParseError as exc:
         raise RuntimeError(f"Failed to parse Panda URDF: {urdf_path}") from exc
 
+    required = (
+        {str(name) for name in required_joint_names}
+        if required_joint_names is not None
+        else None
+    )
     bounds: dict[str, tuple[float, float]] = {}
     for joint in root.findall("joint"):
         name = str(joint.attrib.get("name", "")).strip()
         if not name:
+            continue
+        if required is not None and name not in required:
             continue
         limit = joint.find("limit")
         if limit is None:
             continue
         safety = joint.find("safety_controller")
         try:
-            if safety is not None:
-                lower = float(safety.attrib.get("soft_lower_limit", limit.attrib["lower"]))
-                upper = float(safety.attrib.get("soft_upper_limit", limit.attrib["upper"]))
-            else:
-                lower = float(limit.attrib["lower"])
-                upper = float(limit.attrib["upper"])
+            hard_lower = float(limit.attrib["lower"])
+            hard_upper = float(limit.attrib["upper"])
         except (KeyError, ValueError) as exc:
             raise RuntimeError(
-                f"Invalid position limits for joint {name!r} in {urdf_path}"
+                f"Invalid hard joint limits for joint {name!r} in {urdf_path}"
+            ) from exc
+        if not (
+            math.isfinite(hard_lower)
+            and math.isfinite(hard_upper)
+            and hard_lower < hard_upper
+        ):
+            raise RuntimeError(
+                f"Invalid hard joint limits for joint {name!r} in {urdf_path}: "
+                f"[{hard_lower}, {hard_upper}]"
+            )
+        if not bool(use_soft_limits):
+            bounds[name] = (hard_lower, hard_upper)
+            continue
+        if safety is None:
+            raise RuntimeError(
+                f"Missing soft joint limits for joint {name!r} in {urdf_path}: "
+                "expected safety_controller soft_lower_limit/soft_upper_limit"
+            )
+        try:
+            lower = float(safety.attrib["soft_lower_limit"])
+            upper = float(safety.attrib["soft_upper_limit"])
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError(
+                f"Invalid soft joint limits for joint {name!r} in {urdf_path}: "
+                "expected finite soft_lower_limit and soft_upper_limit"
             ) from exc
         if not (math.isfinite(lower) and math.isfinite(upper) and lower < upper):
             raise RuntimeError(
-                f"Invalid position limits for joint {name!r} in {urdf_path}: "
+                f"Invalid soft joint limits for joint {name!r} in {urdf_path}: "
                 f"[{lower}, {upper}]"
+            )
+        eps = 1e-9
+        if lower < hard_lower - eps or upper > hard_upper + eps:
+            raise RuntimeError(
+                f"Soft joint limits for joint {name!r} in {urdf_path} are outside "
+                f"hard position limits: soft=[{lower}, {upper}] "
+                f"hard=[{hard_lower}, {hard_upper}]"
             )
         bounds[name] = (lower, upper)
     return bounds
 
 
-def _extract_joint_limits(jmg: Any, joint_names: Sequence[str]) -> list[JointLimit]:
-    urdf_bounds = _load_panda_position_bounds()
+def _extract_joint_limits(
+    jmg: Any,
+    joint_names: Sequence[str],
+    *,
+    use_soft_limits: bool = True,
+) -> list[JointLimit]:
+    urdf_bounds = _load_panda_position_bounds(
+        joint_names,
+        use_soft_limits=bool(use_soft_limits),
+    )
     missing = [str(name) for name in joint_names if str(name) not in urdf_bounds]
     if missing:
+        mode = "soft" if bool(use_soft_limits) else "hard"
         raise RuntimeError(
-            "Missing Panda URDF position limits for active joint(s): " + ", ".join(missing)
+            f"Missing Panda URDF {mode} position limits for active joint(s): "
+            + ", ".join(missing)
         )
 
     try:

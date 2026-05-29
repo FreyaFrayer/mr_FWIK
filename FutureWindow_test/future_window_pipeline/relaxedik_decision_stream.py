@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
+import re
+import tempfile
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Sequence
@@ -12,6 +14,9 @@ import numpy as np
 from future_window_ik.types import TaskPoint
 
 from .streams import DecisionResult
+
+
+_URDF_SETTING_RE = re.compile(r"^(\s*)urdf\s*:\s*(.*?)(\s+#.*)?$")
 
 
 class RelaxedIKDecisionStream:
@@ -40,9 +45,10 @@ class RelaxedIKDecisionStream:
         self.logger = logger
 
         self.robot_context = robot_model if hasattr(robot_model, "dof") else None
-        self.dof = int(getattr(self.robot_context, "dof", 0) or 0)
-        self.lower_bounds = self._optional_bounds("lower_bounds")
-        self.upper_bounds = self._optional_bounds("upper_bounds")
+        self.dof = self._required_dof()
+        self.lower_bounds = self._required_bounds("lower_bounds")
+        self.upper_bounds = self._required_bounds("upper_bounds")
+        self._validate_bound_pair()
 
         solver = relaxedik_solver_or_node
         if solver is None:
@@ -51,10 +57,21 @@ class RelaxedIKDecisionStream:
                 resolved_core_path,
                 setting_file_path,
             )
-            solver = self._make_direct_solver(resolved_core_path, resolved_setting_file)
+            effective_setting_file, effective_urdf_path = self._prepare_effective_setting_file(
+                resolved_setting_file
+            )
+            solver = self._make_direct_solver(resolved_core_path, effective_setting_file)
+            urdf_note = (
+                f" effective_urdf={effective_urdf_path}"
+                if effective_urdf_path is not None
+                else ""
+            )
             self._info(
                 "RelaxedIK direct solver initialized: "
-                f"core_path={resolved_core_path} setting_file={resolved_setting_file}"
+                f"core_path={resolved_core_path} "
+                f"original_setting_file={resolved_setting_file} "
+                f"setting_file={effective_setting_file}"
+                f"{urdf_note}"
             )
 
         if not callable(getattr(solver, "solve_position", None)) and hasattr(solver, "relaxed_ik"):
@@ -108,16 +125,43 @@ class RelaxedIKDecisionStream:
                 failure_reason=str(exc),
             )
 
-    def _optional_bounds(self, attr_name: str) -> np.ndarray | None:
+    def _required_dof(self) -> int:
         if self.robot_context is None:
-            return None
+            raise ValueError(
+                "RelaxedIKDecisionStream requires a robot context exposing dof "
+                "and configured joint limits"
+            )
+        try:
+            dof = int(getattr(self.robot_context, "dof"))
+        except Exception as exc:
+            raise ValueError("RelaxedIKDecisionStream robot context has no valid dof") from exc
+        if dof <= 0:
+            raise ValueError(f"RelaxedIKDecisionStream robot context has invalid dof={dof}")
+        return dof
+
+    def _required_bounds(self, attr_name: str) -> np.ndarray:
         try:
             values = np.asarray(getattr(self.robot_context, attr_name), dtype=float).reshape(-1)
-        except Exception:
-            return None
-        if values.size == 0 or not np.all(np.isfinite(values)):
-            return None
+        except Exception as exc:
+            raise ValueError(
+                f"RelaxedIKDecisionStream requires robot context {attr_name} "
+                "configured joint limits"
+            ) from exc
+        if values.shape != (self.dof,):
+            raise ValueError(
+                f"RelaxedIKDecisionStream robot context {attr_name} shape "
+                f"{values.shape} does not match robot dof {self.dof}"
+            )
+        if not np.all(np.isfinite(values)):
+            raise ValueError(
+                f"RelaxedIKDecisionStream robot context {attr_name} contains non-finite values"
+            )
         return values
+
+    def _validate_bound_pair(self) -> None:
+        if not bool(np.all(self.lower_bounds < self.upper_bounds)):
+            limit_mode = str(getattr(self.robot_context, "limit_mode", "configured"))
+            raise ValueError(f"RelaxedIKDecisionStream robot {limit_mode} joint limits are invalid")
 
     def _validate_current_q(self, current_q: Sequence[float]) -> np.ndarray:
         q = np.asarray(current_q, dtype=float).reshape(-1)
@@ -140,13 +184,10 @@ class RelaxedIKDecisionStream:
         return q
 
     def _check_bounds(self, q: np.ndarray, label: str) -> None:
-        if self.lower_bounds is None or self.upper_bounds is None:
-            return
-        if q.shape != self.lower_bounds.shape or q.shape != self.upper_bounds.shape:
-            return
         eps = 1e-9
         if not bool(np.all(q >= self.lower_bounds - eps) and np.all(q <= self.upper_bounds + eps)):
-            raise ValueError(f"{label} is outside robot joint limits")
+            limit_mode = str(getattr(self.robot_context, "limit_mode", "soft"))
+            raise ValueError(f"{label} is outside robot {limit_mode} joint limits")
 
     def _reset_solver(self, current_q: np.ndarray) -> None:
         reset_fn = getattr(self.solver, "reset", None)
@@ -194,15 +235,75 @@ class RelaxedIKDecisionStream:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         solver_cls = getattr(module, "RelaxedIKRust")
-        # RelaxedIK core resolves `configs/urdfs/<urdf>` from process cwd
-        # during solver construction.  Keep that upstream convention intact by
-        # entering the core directory only while creating the resident solver.
+        # RelaxedIK core keeps resolving relative URDF names from process cwd.
+        # Enter the core directory during construction so existing examples
+        # still work; Panda pipeline settings use an absolute URDF path.
         previous_cwd = Path.cwd()
         try:
             os.chdir(core_path)
             return solver_cls(str(setting_file_path))
         finally:
             os.chdir(previous_cwd)
+
+    def _prepare_effective_setting_file(self, setting_file_path: Path) -> tuple[Path, Path | None]:
+        setting_text = setting_file_path.read_text(encoding="utf-8")
+        urdf_value = self._read_setting_urdf_value(setting_text, setting_file_path)
+        if urdf_value != "panda.urdf":
+            return setting_file_path, None
+
+        from future_window_ik import robot_context
+
+        panda_urdf_path = robot_context.resolve_panda_urdf_path().resolve()
+        effective_setting = self._rewrite_setting_urdf(
+            setting_text,
+            str(panda_urdf_path),
+            setting_file_path,
+        )
+
+        temp_dir = tempfile.TemporaryDirectory(prefix="future_window_relaxedik_")
+        self._relaxedik_effective_setting_dir = temp_dir
+        effective_path = Path(temp_dir.name) / f"{setting_file_path.stem}_effective.yaml"
+
+        effective_path.write_text(
+            effective_setting,
+            encoding="utf-8",
+        )
+        return effective_path, panda_urdf_path
+
+    @staticmethod
+    def _read_setting_urdf_value(setting_text: str, setting_file_path: Path) -> str:
+        for line in setting_text.splitlines():
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = _URDF_SETTING_RE.match(line)
+            if match is None:
+                continue
+            value = match.group(2).strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            return value
+        raise RuntimeError(f"RelaxedIK setting file is missing top-level urdf: {setting_file_path}")
+
+    @staticmethod
+    def _rewrite_setting_urdf(
+        setting_text: str,
+        urdf_path: str,
+        setting_file_path: Path,
+    ) -> str:
+        lines = setting_text.splitlines(keepends=True)
+        for index, line in enumerate(lines):
+            body = line.rstrip("\r\n")
+            newline = line[len(body):]
+            stripped = body.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = _URDF_SETTING_RE.match(body)
+            if match is None:
+                continue
+            lines[index] = f"{match.group(1)}urdf: {urdf_path}{newline}"
+            return "".join(lines)
+        raise RuntimeError(f"RelaxedIK setting file is missing top-level urdf: {setting_file_path}")
 
     def _resolve_core_path(self, core_path: str | os.PathLike[str] | None) -> Path:
         requested = str(core_path or os.environ.get("RELAXED_IK_CORE_PATH", "")).strip()
@@ -225,6 +326,7 @@ class RelaxedIKDecisionStream:
         for root in roots:
             base = root if root.is_dir() else root.parent
             for candidate in (
+                base / "relaxed_ik_ros2" / "relaxed_ik_core",
                 base / "relaxed_ik_ros2-master" / "relaxed_ik_core",
                 base / "RelaxedIK" / "src" / "relaxed_ik_ros2" / "relaxed_ik_core",
                 base / "src" / "relaxed_ik_ros2" / "relaxed_ik_core",
